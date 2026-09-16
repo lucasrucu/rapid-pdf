@@ -271,15 +271,28 @@ def _apply_geometry(window, record: dict) -> bool:
 
 
 def _restorable(record: dict) -> tuple:
-    """Split one window's tabs into (found, missing count).
+    """Split one window's tabs into (found, missing count, current index).
 
     The existence check is here rather than at open time on purpose: a mapped
     drive that is offline takes every tab with it at once, and the answer to
     that has to be one status line rather than one dialog per file.
+
+    THE THIRD RETURN VALUE. `record["current"]` is the front tab's position in
+    the FULL saved tab list. Dropping missing tabs shortens that list, and a
+    tab dropped before the front one shifts everything after it down by one,
+    so the saved index cannot be reused as-is against `found`. This resolves
+    it by identity: find which tab object was current before filtering, then
+    report its position in `found` (0 if that tab is itself the one missing,
+    which is no worse than what an all-missing-before-current record already
+    did).
     """
+    tabs = record.get("tabs") or []
+    saved_current = record.get("current") or 0
+    current_tab = tabs[saved_current] if 0 <= saved_current < len(tabs) else None
+
     found = []
     missing = 0
-    for tab in record.get("tabs") or []:
+    for tab in tabs:
         try:
             exists = os.path.isfile(tab["path"])
         except (OSError, ValueError):
@@ -288,7 +301,9 @@ def _restorable(record: dict) -> tuple:
             found.append(tab)
         else:
             missing += 1
-    return found, missing
+
+    current = found.index(current_tab) if current_tab in found else 0
+    return found, missing, current
 
 
 def _missing_line(count: int) -> str:
@@ -297,8 +312,12 @@ def _missing_line(count: int) -> str:
     return f"{count} files from the last session could not be found."
 
 
-def _fill_window(window, record: dict, tabs: list) -> None:
+def _fill_window(window, tabs: list, current: int) -> None:
     """Give a window the tabs from one record, all of them lazy.
+
+    `current` is already the front tab's position within `tabs` (see
+    `_restorable`), not the raw value off the record, so no re-adjustment for
+    dropped tabs happens here.
 
     Exactly one file is read here, the one that was in front. Bringing a tab
     forward is what opens it (`set_active` -> `ensure_loaded`), and
@@ -314,7 +333,6 @@ def _fill_window(window, record: dict, tabs: list) -> None:
                         fit_mode=tab.get("fit_mode"),
                         raster_scale=tab.get("raster_scale") or 0.0)
 
-    current = record.get("current") or 0
     area.set_current_index(min(max(current, 0), area.count() - 1))
     front = area.current_view()
     if front is not None:
@@ -341,22 +359,22 @@ def restore_session(first_window, registry=None) -> int:
     missing = 0
     usable = []
     for record in records:
-        tabs, gone = _restorable(record)
+        tabs, gone, current = _restorable(record)
         missing += gone
         if tabs:
-            usable.append((record, tabs))
+            usable.append((record, tabs, current))
     if not usable:
         return missing
 
-    first_record, first_tabs = usable[0]
+    first_record, first_tabs, first_current = usable[0]
     _apply_geometry(first_window, first_record)
-    _fill_window(first_window, first_record, first_tabs)
+    _fill_window(first_window, first_tabs, first_current)
 
-    for record, tabs in usable[1:]:
+    for record, tabs, current in usable[1:]:
         window = registry.create_window(show=False)
         if not _apply_geometry(window, record):
             window.resize(first_window.size())
-        _fill_window(window, record, tabs)
+        _fill_window(window, tabs, current)
         window.show()
 
     return missing
