@@ -812,7 +812,7 @@ class TabTearOff:
             # to reflow, and the thing following the cursor is the window
             # itself. Merging it into another window mid-drag would mean
             # emptying and closing the very window under the pointer.
-            if self._source_window is not None:
+            if _usable(self._source_window):
                 self._source_window.move(self.ghost_position(global_pos))
             # The lone tab has nothing to attach, so the empty ghost slot in
             # the target's strip is the ONLY thing telling you the window will

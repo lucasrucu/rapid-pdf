@@ -181,11 +181,20 @@ class _OcrUiController(QObject):
         the private document the bytes came from is closed and there is no
         moment when two threads are in one fitz document. `replace_from_bytes`
         keeps the path, so the next save still writes where it always would.
+
+        `self._doc.doc is None` means the document was closed while this ran.
+        `ui/document_view.py`'s `_shutdown_ocr` cancels and waits for this
+        thread before it lets a close touch the document, precisely so that
+        cannot happen; this check is the backstop for whatever path does not
+        go through it. Applying the payload here regardless would silently
+        resurrect a document the user already closed.
         """
         self._dialog.deleteLater()
         applied = self._ocred
         if self._payload is not None:
-            if not self._doc.replace_from_bytes(self._payload):
+            if self._doc.doc is None:
+                applied = 0
+            elif not self._doc.replace_from_bytes(self._payload):
                 self._errors.append(
                     (0, self._doc.last_open_error or
                      "The OCR result could not be applied to the document."))
