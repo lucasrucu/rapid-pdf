@@ -184,6 +184,47 @@ def test_straggler_past_the_single_file_window_still_joins(qapp, unique_name, pd
     assert sorted(batches[0][0]) == sorted(pdfs[:3])
 
 
+def test_a_lone_combine_launch_keeps_the_wide_window_open(qapp, unique_name, pdfs):
+    """The residual-risk gap from docs/explorer-integration.md, pinned.
+
+    A single `--combine` arrival used to get only the flat 700 ms window
+    (the wide one only kicked in once a SECOND launch had already landed),
+    so a sibling that was still cold-starting its own interpreter often
+    missed it: the first file flushed alone as a one-file no-op "combine",
+    and the second landed as its own separate one-file combine right behind
+    it. Two selected PDFs, two untouched tabs, nothing merged.
+
+    Nobody combines a single file, so a lone `--combine` launch is now
+    treated as the possible start of a burst from its very first arrival.
+    """
+    server = InstanceServer()
+    batches = []
+    server.batch_ready.connect(lambda f, c: batches.append((list(f), c)))
+    server.arm()
+    server.add_launch([pdfs[0]], True)
+    _pump(qapp, si.AGGREGATE_MS + 250)          # past the old flat window
+    assert batches == [], "a lone combine flushed before the wide window closed"
+    server.add_launch([pdfs[1]], True)          # the straggler, arriving late
+    _pump(qapp, si.BURST_AGGREGATE_MS + 400)
+    assert len(batches) == 1
+    assert sorted(batches[0][0]) == sorted(pdfs[:2])
+    assert batches[0][1] is True
+
+
+def test_a_lone_plain_open_still_uses_the_fast_window(qapp, unique_name, pdfs):
+    """The widened window is specific to `--combine`: a plain open of one
+    file (double-clicking it, no burst possible) must not pay the extra
+    wait before its tab shows up."""
+    server = InstanceServer()
+    batches = []
+    server.batch_ready.connect(lambda f, c: batches.append((list(f), c)))
+    server.arm()
+    server.add_launch([pdfs[0]], False)
+    _pump(qapp, si.AGGREGATE_MS + 250)
+    assert len(batches) == 1
+    assert batches[0] == ([pdfs[0]], False)
+
+
 def test_nothing_is_emitted_before_arm(qapp, unique_name, pdfs):
     """listen() now runs before the window is built, so batches must wait."""
     server = InstanceServer()
