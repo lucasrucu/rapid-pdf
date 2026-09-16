@@ -84,7 +84,7 @@ way to remove a page ever turns up, it goes through those two methods too.
 import os
 import uuid
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QMessageBox, QTabWidget, QVBoxLayout,
@@ -109,8 +109,8 @@ from ui.search_bar import SearchBar
 from ui.theme import ThemeManager
 from ui.toolbar import ToolBar
 from ui.worker import (
-    DocumentSearcher, report_task_error, run_blocking_with_progress,
-    shutdown_tasks,
+    SHUTDOWN_WAIT_MS, DocumentSearcher, report_task_error,
+    run_blocking_with_progress, shutdown_tasks,
 )
 
 # Debounce for search-as-you-type: long enough that fast typing doesn't
@@ -708,7 +708,14 @@ class DocumentView(QWidget):
         would, and neither may be left running into a widget that is going
         away. Both are stopped and JOINED here, so nothing this view started
         outlives it. See ui/worker.py.
+
+        The OCR QThread is the third one, and it is not managed by
+        `ui/worker.py`: `run_ocr_enhance` parents it directly to this widget
+        (see `core/ocr_worker.py`), so `_shutdown_ocr` has to be called ahead
+        of `deleteLater` reaching it, or Qt destroys a running QThread, which
+        is undefined behaviour in PySide6.
         """
+        self._shutdown_ocr()
         if self._searcher is not None:
             self._searcher.shutdown()
             self._searcher = None
@@ -718,6 +725,46 @@ class DocumentView(QWidget):
         self._close_org_render()
         self._close_panel_render()
         self._doc.close()
+
+    def _shutdown_ocr(self):
+        """Cancel any in-flight "Enhance for Search" pass and wait for it to
+        actually stop, before anything here touches `self._doc` or lets this
+        widget be torn down.
+
+        Two things go wrong without this. `run_ocr_enhance` parents its
+        QThread to this widget, and destroying a QThread while it is still
+        running is undefined behaviour in PySide6 (a plausible crash), so a
+        close that reaches `deleteLater` mid-OCR is not safe. And if the
+        thread instead survives past `self._doc.close()`,
+        `_OcrUiController.on_thread_finished` calls `replace_from_bytes` on
+        the document that was just closed, silently resurrecting it with
+        OCR'd content. Cancelling and waiting HERE, before `clear_document`
+        or `teardown` do anything else, closes both races at once: by the
+        time either goes on to touch `self._doc`, there is no OCR thread left
+        that could still land on it.
+
+        A raw `self._ocr_thread.wait()` would deadlock: `on_worker_finished`
+        is what calls `thread.quit()`, and it only runs once Qt delivers its
+        queued cross-thread connection, which needs THIS (UI) thread's event
+        loop pumped. So this pumps events instead, watching `self._ocr_thread`
+        itself -- cleared by `_on_ocr_finished` only once the result has
+        already been applied (or dropped) -- rather than the QThread's own
+        running state.
+        """
+        if self._ocr_thread is None:
+            return
+        if self._ocr_worker is not None:
+            self._ocr_worker.cancel()
+        deadline = QElapsedTimer()
+        deadline.start()
+        while self._ocr_thread is not None and deadline.elapsed() < SHUTDOWN_WAIT_MS:
+            QApplication.processEvents()
+        if self._ocr_thread is not None:
+            # Should not happen: OCRWorker.run() emits `finished`
+            # unconditionally, cancelled or not. Logged rather than looped
+            # forever, the same trade `BackgroundTask.shutdown` makes for
+            # every other worker in the app.
+            print("OCR thread did not stop on close; abandoning it")
 
     # ------------------------------------------------------------------
     # File operations
@@ -1060,7 +1107,13 @@ class DocumentView(QWidget):
         The prompt is the caller's job: this runs after the decision to close
         has been made, which is why both `close_document` and the
         X-closes-document path in MainWindow.closeEvent can share it.
+
+        `_shutdown_ocr` goes first, same as in `teardown`: an "Enhance for
+        Search" pass still running when `self._doc.close()` below runs is
+        what lets its result land on a document that is no longer open. See
+        `_shutdown_ocr` for the whole story.
         """
+        self._shutdown_ocr()
         self._close_org_render()
         self._close_panel_render()
         self._search_bar.hide()
