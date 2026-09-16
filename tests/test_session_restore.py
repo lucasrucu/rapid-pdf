@@ -434,6 +434,37 @@ def test_a_missing_file_is_skipped_and_the_rest_still_come_back(
     area.check_invariant()
 
 
+def test_a_missing_tab_before_current_still_becomes_current(
+        qt_app, registry, store, tmp_path):
+    """The bug: a tab dropped BEFORE the front one used to shift the front
+    index onto the wrong survivor.
+
+    tabs = [gone.pdf, a.pdf, b.pdf], current=1 (a.pdf was in front). Once
+    gone.pdf is filtered out, found=[a, b] and a plain re-clamp of the raw
+    index 1 lands on b, not a.
+    """
+    gone = str(tmp_path / "gone.pdf")
+    a = make_pdf(tmp_path, "alpha.pdf")
+    b = make_pdf(tmp_path, "beta.pdf")
+    store.session.windows = [{
+        "geometry": None, "screen": None, "current": 1,
+        "tabs": [{"path": gone, "page": 0, "zoom": 0.0, "fit_mode": None},
+                 {"path": a, "page": 0, "zoom": 0.0, "fit_mode": None},
+                 {"path": b, "page": 0, "zoom": 0.0, "fit_mode": None}],
+    }]
+
+    window = restored_window(qt_app, registry)
+    missing = restore_session(window, registry)
+    area = window.document_area()
+
+    assert missing == 1
+    assert area.count() == 2
+    assert [v.document_path() for v in area.views()] == [a, b]
+    assert area.current_index() == 0
+    assert area.view_at(area.current_index()).document_path() == a
+    area.check_invariant()
+
+
 def test_the_missing_count_lands_in_the_status_bar(
         qt_app, registry, store, tmp_path):
     a = make_pdf(tmp_path, "alpha.pdf")

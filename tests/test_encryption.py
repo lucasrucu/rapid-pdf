@@ -347,7 +347,7 @@ def test_session_restore_of_an_encrypted_file_re_prompts(locked, tmp_path):
 
     record = {"tabs": [{"path": locked, "page": 0, "zoom": 1.0,
                         "raster_scale": 1.0, "fit_mode": None}]}
-    found, missing = _restorable(record)
+    found, missing, _ = _restorable(record)
     assert missing == 0 and len(found) == 1
     assert set(found[0]) == {"path", "page", "zoom", "raster_scale", "fit_mode"}, (
         "session tabs must record nothing beyond these; a password field here "

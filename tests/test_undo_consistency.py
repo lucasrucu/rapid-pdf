@@ -20,7 +20,7 @@ import fitz
 import pytest
 
 from PySide6.QtCore import QPoint, QRectF, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QUndoCommand
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core.page_ops import move_rows
@@ -549,24 +549,67 @@ def test_a_command_with_no_affected_views_is_still_silent():
     assert _affected(object()) == ()
 
 
+class _NamedCommand(QUndoCommand):
+    """A real QUndoCommand naming whichever views it was built with."""
+
+    def __init__(self, views, text="edit"):
+        super().__init__(text)
+        self._views = views
+        self.redo_calls = 0
+        self.undo_calls = 0
+
+    def affected_views(self):
+        return tuple(self._views)
+
+    def redo(self):
+        self.redo_calls += 1
+
+    def undo(self):
+        self.undo_calls += 1
+
+
 def test_the_stack_tracks_the_views_a_command_names(qt_app):
-    from PySide6.QtGui import QUndoCommand
-
-    class Cmd(QUndoCommand):
-        def __init__(self, views):
-            super().__init__("edit")
-            self._views = views
-
-        def affected_views(self):
-            return tuple(self._views)
-
     stack = WindowUndoStack()
     view = _Bare()
-    stack.push(Cmd([view]))
+    stack.push(_NamedCommand([view]))
     assert stack.touches(view)
     assert stack.drop_history_for(view) is True
-    assert stack.count() == 0
+    assert not stack.touches(view)
     assert stack.drop_history_for(view) is False
+
+
+def test_closing_one_view_leaves_the_others_command_undoable(qt_app):
+    """THE BUG, in one test. Two tabs sharing one window's stack: closing one
+    used to wipe both, so a document nobody touched lost its own undo."""
+    stack = WindowUndoStack()
+    a = _Bare()
+    b = _Bare()
+    cmd_a = _NamedCommand([a], "edit a")
+    cmd_b = _NamedCommand([b], "edit b")
+    stack.push(cmd_a)
+    stack.push(cmd_b)
+    assert stack.count() == 2
+    assert cmd_a.redo_calls == 1 and cmd_b.redo_calls == 1, "push() runs redo()"
+
+    assert stack.drop_history_for(a) is True
+    assert not stack.touches(a)
+    assert stack.touches(b)
+
+    assert stack.canUndo()
+    stack.undo()
+    assert cmd_b.undo_calls == 1, "b's own command still runs"
+    assert cmd_a.undo_calls == 0, "a's neutered command never does"
+
+    # Undoing further reaches a's now-inert command: no crash, no effect.
+    assert stack.canUndo()
+    stack.undo()
+    assert cmd_a.undo_calls == 0
+    assert not stack.canUndo()
+
+    stack.redo()
+    stack.redo()
+    assert cmd_a.redo_calls == 1, "unchanged since the original push, not re-run"
+    assert cmd_b.redo_calls == 2, "b's real redo ran again, the second time"
 
 
 def test_a_dropped_redo_branch_retires_the_save_marker(qt_app):
