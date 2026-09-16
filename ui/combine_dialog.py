@@ -45,12 +45,12 @@ class CombineDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Combine PDFs")
         self.setModal(True)
-        # Combining is a whole-screen activity: open near-maximized (the
-        # dialog stays freely resizable, min size keeps the controls usable).
+        # Freely resizable; the minimum keeps the controls usable once
+        # someone drags it down. The OPENING size is decided below, from the
+        # number of cards there actually are (see _size_to_content), not a
+        # fixed fraction of the screen: two files no longer pop a
+        # near-maximized window with two small cards floating in it.
         self.setMinimumSize(640, 480)
-        screen = self.screen() or QGuiApplication.primaryScreen()
-        avail = screen.availableGeometry()
-        self.resize(int(avail.width() * 0.92), int(avail.height() * 0.92))
         self._zoom = float(_session_state["zoom"])
         # Unspent Ctrl+wheel travel, in angleDelta units (120 to a notch).
         self._zoom_accum = 0
@@ -74,6 +74,7 @@ class CombineDialog(QDialog):
 
         self._setup_ui(palette)
         self._populate()
+        self._size_to_content()
 
     def apply_palette(self, palette):
         """Theme the thumbnail delegate, the same call the page panel, organizer,
@@ -174,6 +175,41 @@ class CombineDialog(QDialog):
         f = self._zoom
         return (max(40, int(THUMB_W * f)), max(52, int(THUMB_H * f)),
                 max(56, int(ITEM_W * f)), max(76, int(ITEM_H * f)))
+
+    def _size_to_content(self):
+        """Open sized to the cards there actually are, not a fixed 92% of
+        the screen every time.
+
+        Before this, a 2-file combine and a 40-file combine opened at
+        identical near-maximized size, so the common "combine a couple of
+        drawings" case dwarfed its own two cards in a mostly-empty window.
+        This lays the starting cards out into a grid (capped at a
+        comfortable column count) and sizes the dialog to fit that grid,
+        still clamped to the old 640x480 minimum on the small end and to
+        92% of the screen on the large end, so a genuinely big combine still
+        gets the room it needs. The dialog stays freely resizable either
+        way, and the list itself scrolls if cards are added later (Expand).
+        """
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        max_w = int(avail.width() * 0.92)
+        max_h = int(avail.height() * 0.92)
+
+        count = max(1, self._list.count())
+        _, _, iw, ih = self._sizes()
+        # As many columns as fit comfortably, capped so a couple of files
+        # don't stretch into one wide row, and never more columns than cards.
+        columns = max(1, min(count, 5, max(1, (max_w - 40) // iw)))
+        rows = -(-count // columns)   # ceil div
+
+        chrome_w = 48    # dialog margins + a little slack for the scrollbar
+        chrome_h = 150   # hint bar + button row + margins + spacing
+        width = columns * iw + chrome_w
+        height = rows * ih + chrome_h
+
+        width = max(self.minimumWidth(), min(width, max_w))
+        height = max(self.minimumHeight(), min(height, max_h))
+        self.resize(width, height)
 
     def _make_unit_item(self, src_idx: int) -> QListWidgetItem:
         src = self._sources[src_idx]

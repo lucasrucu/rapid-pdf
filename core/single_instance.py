@@ -216,8 +216,22 @@ class InstanceServer(QObject):
         self._timer.start(self._interval())   # restart: wait for stragglers
 
     def _interval(self) -> int:
-        """Per-arrival wait, clamped by the absolute ceiling."""
-        base = BURST_AGGREGATE_MS if self._launches > 1 else AGGREGATE_MS
+        """Per-arrival wait, clamped by the absolute ceiling.
+
+        A `--combine` launch gets the wide burst window from its very FIRST
+        arrival, not only once a second one has landed. Nobody combines a
+        single file, so a lone `--combine` launch is, for all practical
+        purposes, always the first sibling of an Explorer multi-select
+        burst, and the rest are still cold-starting their own interpreter
+        and Qt behind it. Gating the wide window on `self._launches > 1`
+        left exactly the gap docs/explorer-integration.md calls out under
+        "Residual risk": a launch that lands after the first one has already
+        flushed alone joins nothing, and each single-file "combine" becomes
+        its own one-file no-op tab instead of the two landing together. A
+        plain (non-combine) open still gets the fast 700 ms path.
+        """
+        wide = self._launches > 1 or self._pending_combine
+        base = BURST_AGGREGATE_MS if wide else AGGREGATE_MS
         if self._window.isValid():
             left = MAX_AGGREGATE_MS - self._window.elapsed()
             base = max(0, min(base, int(left)))

@@ -135,6 +135,15 @@ not a tweak.
 ## Residual risk
 
 If a launch lands after a batch has already flushed, it emits as a second
-batch rather than joining the first. The widened burst window makes this
-unlikely, but it is not impossible on a very heavily loaded machine. The
-proper fix is the COM verb above, which removes the burst entirely.
+batch rather than joining the first. This used to be a real gap: the wide
+`BURST_AGGREGATE_MS` window only kicked in once a SECOND launch had already
+landed, so the first arrival of a `--combine` burst sat behind the plain
+700 ms window, and a sibling process that was still cold-starting its own
+interpreter often missed it, each landing as its own one-file "combine"
+(a two-PDF select producing two untouched tabs instead of one merged one,
+reported 2026-09-16). Fixed by widening the window from the FIRST arrival
+whenever it carries `combine=True`, since nobody combines a single file, so
+a lone combine launch is always treated as the possible start of a burst.
+Still not impossible on a very heavily loaded machine (`MAX_AGGREGATE_MS` is
+a hard ceiling at 10 s), just far less likely. The proper fix is the COM
+verb above, which removes the burst entirely.
