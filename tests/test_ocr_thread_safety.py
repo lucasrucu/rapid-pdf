@@ -14,6 +14,19 @@ CRASH 3, THE UNBOUND BUFFER. `_render_page_at_zoom` built a QImage over
 is given, so the image pointed at freed memory for the one line that mattered,
 the `QPixmap.fromImage` that does the real copy.
 
+CRASH 4, THE RACE WITH CLOSING. Neither of the two defects above needed a
+second thread to be doing anything AT THE MOMENT things went wrong; this one
+does. `run_ocr_enhance` parents its QThread to the `DocumentView` widget, and
+`DocumentView.clear_document`/`teardown` used to call `self._doc.close()` (and
+let `teardown` be followed by `deleteLater`) with no regard for whether that
+thread was still running. Destroying a live QThread is undefined behaviour in
+PySide6, and if the thread instead outlived the close, `_OcrUiController.
+on_thread_finished` would call `replace_from_bytes` on the document that was
+just closed, silently reopening it with OCR'd content. `DocumentView.
+_shutdown_ocr` now cancels and waits (pumping events, since the wait cannot be
+a raw blocking one, see its docstring) before either method touches the
+document.
+
 WHAT THESE TESTS CAN DO. Both defects are reachable without a display, unlike
 the tear-off crash, so these are ordinary tests rather than a source rule plus
 a manual harness. What they cannot do is fail RELIABLY on the old code by
@@ -26,11 +39,12 @@ time.
 
 import ast
 import pathlib
+import threading
 
 import fitz
 import pytest
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core.ocr_worker import OCRWorker, run_ocr_enhance
 from core.pdf_document import PDFDocument
@@ -43,10 +57,37 @@ def qt_app():
     yield QApplication.instance() or QApplication([])
 
 
+@pytest.fixture(autouse=True)
+def never_opens_a_dialog(monkeypatch):
+    """A real "Save Now?" prompt (or any other QMessageBox) run to `.exec()`
+    on the offscreen platform blocks forever waiting for input nobody can
+    give it. `_on_ocr_finished` asks exactly that question whenever OCR
+    completes normally with pages enhanced, so the two tests below rely on
+    `_ocr_closing` skipping it entirely; this is the backstop, and it turns a
+    hang into a readable failure for every other test in this file too."""
+    for name in ("question", "warning", "critical", "information", "about"):
+        monkeypatch.setattr(
+            QMessageBox, name,
+            staticmethod(lambda *a, n=name, **k: pytest.fail(
+                f"QMessageBox.{n} opened: {a[1:3]}")))
+
+
 def a_text_pdf(path, text="Already searchable"):
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((72, 144), text, fontsize=18)
+    doc.save(str(path))
+    doc.close()
+    return str(path)
+
+
+def a_scanned_pdf(path, pages=2):
+    """A PDF with no extractable text on any page, so `page_has_text` says
+    every one of them needs OCR (real scans get this for free; a blank page
+    is the cheap equivalent)."""
+    doc = fitz.open()
+    for _ in range(pages):
+        doc.new_page()
     doc.save(str(path))
     doc.close()
     return str(path)
@@ -250,3 +291,91 @@ def test_rendering_the_same_page_twice_agrees(tmp_path):
     assert first.size() == second.size()
     assert first.toImage() == second.toImage()
     doc.close()
+
+
+# ----------------------------------------------------------------------
+# Crash 4: closing a tab/window mid-OCR must not crash or resurrect it
+# ----------------------------------------------------------------------
+
+def _blocking_ocr_page(started: threading.Event, release: threading.Event):
+    """A stand-in for `PDFDocument.ocr_page` that stops precisely where a
+    close needs to catch it: after the worker thread has genuinely started
+    on a page, before it has finished. Real Tesseract timing would make this
+    race non-deterministic; these two events make it exact.
+    """
+    def _ocr_page(self, page_num, language="eng", dpi=150):
+        started.set()
+        release.wait(5)
+        # A real mark, not just a delay, so a resurrection would be visibly
+        # different content and not just "the same document, a bit late".
+        self.doc[page_num].insert_text((10, 10), "OCRDONE", fontsize=12)
+        return True
+    return _ocr_page
+
+
+def test_closing_the_tab_mid_ocr_does_not_crash_or_resurrect_the_document(
+        qt_app, tmp_path, monkeypatch):
+    """`DocumentView.clear_document` (the Ctrl+W / tab-close path) used to
+    call `self._doc.close()` with no regard for an OCR pass still running on
+    it. See the module docstring, CRASH 4.
+    """
+    from ui.main_window import MainWindow
+
+    started = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(PDFDocument, "ocr_page",
+                        _blocking_ocr_page(started, release))
+
+    window = MainWindow()
+    window.open_paths([a_scanned_pdf(tmp_path / "scan.pdf")])
+    view = window.view
+
+    view.enhance_for_search()
+    assert view._ocr_thread is not None, "OCR did not start"
+    assert started.wait(5), "the worker never reached the first page"
+
+    # The worker is blocked inside ocr_page for page 0 right now: a genuine
+    # mid-OCR moment, not just a requested one. Let it finish that one page
+    # shortly after clear_document begins waiting for it.
+    threading.Timer(0.05, release.set).start()
+
+    view.clear_document()   # the exact race from the bug report
+
+    assert view._ocr_thread is None, (
+        "clear_document returned with the OCR thread unaccounted for; "
+        "whatever is left running can still land on self._doc later"
+    )
+    assert view._doc.doc is None, (
+        "OCR finishing after the close silently resurrected the document"
+    )
+    assert not view.has_document()
+    window.close()
+
+
+def test_teardown_also_waits_for_ocr_before_closing_the_document(
+        qt_app, tmp_path, monkeypatch):
+    """The window-close path (`MainWindow._teardown_for_quit`) calls
+    `DocumentView.teardown()` directly on every view, never
+    `clear_document()`. It needs the same guard, or closing a WINDOW (rather
+    than just a tab) mid-OCR reopens the same race one call site over.
+    """
+    from ui.main_window import MainWindow
+
+    started = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(PDFDocument, "ocr_page",
+                        _blocking_ocr_page(started, release))
+
+    window = MainWindow()
+    window.open_paths([a_scanned_pdf(tmp_path / "scan2.pdf")])
+    view = window.view
+
+    view.enhance_for_search()
+    assert started.wait(5), "the worker never reached the first page"
+    threading.Timer(0.05, release.set).start()
+
+    view.teardown()   # what MainWindow._teardown_for_quit calls per view
+
+    assert view._ocr_thread is None
+    assert view._doc.doc is None
+    window.deleteLater()

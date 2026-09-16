@@ -48,6 +48,8 @@ import pathlib
 import fitz
 import pytest
 
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from core.settings import Settings, set_settings
@@ -278,3 +280,72 @@ def test_placeholder_window_survives_adopting_and_giving_up_a_tab(
     assert c.document_area().count() == 2
     a.close()
     c.close()
+
+
+# ----------------------------------------------------------------------
+# 4. The tracker's own window reference, same class of bug, different line
+# ----------------------------------------------------------------------
+
+def _mouse_event(kind, bar, global_pos):
+    """One QMouseEvent aimed at a global point, local position mapped through
+    the bar the way test_tab_tear_off.py's `_mouse` does."""
+    local = QPointF(bar.mapFromGlobal(global_pos))
+    return QMouseEvent(kind, local, QPointF(global_pos),
+                       Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier)
+
+
+def test_source_window_closing_mid_drag_does_not_crash_the_tracker(
+        qt_app, store, tmp_path):
+    """`_track`'s whole-window branch: `self._source_window.move(...)`.
+
+    Every OTHER window reference in tab_tear_off.py is guarded by `_usable`
+    (shiboken6.isValid), because a drag holds window references across many
+    mouse events and one of them can close mid-gesture. This one was guarded
+    only by `is not None`.
+
+    REPRO: drag a window that holds a single tab (the whole-window case,
+    `_whole_window`), then close that source window some other way while the
+    drag is still live (e.g. taskbar > Close). The next mouseMoveEvent runs
+    `_track`, which called `.move()` on a wrapper around a deleted C++
+    object and raised RuntimeError inside a Qt virtual method: the
+    0xC000041D crash class this file exists to catch the causes of.
+
+    Driven through the API rather than a real drag, same as
+    `test_placeholder_window_survives_adopting_and_giving_up_a_tab` above:
+    offscreen has no pointer to grab. A second, unregistered window stands in
+    for the real source closing, so `shiboken6.delete` (same tool
+    tests/test_multi_window.py uses for this class of bug) can destroy its
+    C++ side without also taking `bar` down with it: `bar` is a real child
+    of the ACTUAL source window and would crash on dispatch for an unrelated
+    reason if that one were deleted instead.
+    """
+    from shiboken6 import delete
+
+    WindowRegistry.instance().quit_on_last_window = False
+    window = MainWindow()
+    window.show()
+    window.open_paths([a_pdf(tmp_path / "solo.pdf")])
+    bar = window.document_area().bar()
+    tear_off = bar.tear_off()
+
+    # Press on the only tab, then cross the tear threshold: the same
+    # whole-window state a real drag reaches.
+    press_pos = bar.mapToGlobal(bar.tabRect(0).center())
+    tear_off.press(_mouse_event(QMouseEvent.Type.MouseButtonPress, bar, press_pos))
+    move_pos = press_pos + QPoint(0, 200)
+    tear_off.move(_mouse_event(QMouseEvent.Type.MouseMove, bar, move_pos))
+
+    assert tear_off.is_dragging()
+    assert tear_off._whole_window, "the single-tab case is the one this bug is in"
+    assert tear_off._source_window is window
+
+    victim = MainWindow()
+    WindowRegistry.instance().unregister(victim)   # not a real drop target
+    tear_off._source_window = victim
+    delete(victim)                                  # straight to the C++ destructor
+
+    # The next mouseMoveEvent from the bug report. Must not raise.
+    tear_off._track(move_pos + QPoint(0, 40))
+
+    window.close()

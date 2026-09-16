@@ -277,6 +277,7 @@ class DocumentView(QWidget):
         self._active = True
         self._ocr_thread = None  # active OCR QThread, or None when idle
         self._ocr_worker = None  # keep a ref alive alongside the thread
+        self._ocr_closing = False  # set by _shutdown_ocr; see its docstring
         # Rows the page panel should end up with highlighted after the next
         # structural edit (the pages that were just moved). Consumed once.
         self._pending_page_selection = None
@@ -750,9 +751,17 @@ class DocumentView(QWidget):
         itself -- cleared by `_on_ocr_finished` only once the result has
         already been applied (or dropped) -- rather than the QThread's own
         running state.
+
+        `self._ocr_closing` is what keeps a NORMAL completion, landing while
+        this waits, from doing normal-completion things: `_on_ocr_finished`
+        checks it and skips straight past the canvas/panel refresh and the
+        "Save Now?" prompt, because a document about to be closed has nothing
+        left worth refreshing, and a modal prompt there would freeze this
+        close on a question nobody asked.
         """
         if self._ocr_thread is None:
             return
+        self._ocr_closing = True
         if self._ocr_worker is not None:
             self._ocr_worker.cancel()
         deadline = QElapsedTimer()
@@ -1276,6 +1285,10 @@ class DocumentView(QWidget):
         # so OCR runs against the up-to-date page content, not stale markup.
         self._flush_annotations()
 
+        # A fresh run, not one a previous close cut short: it deserves the
+        # normal completion (canvas refresh, "Save Now?") if it finishes on
+        # its own. See `_shutdown_ocr`.
+        self._ocr_closing = False
         self.status_message.emit("Enhancing for search (OCR)…")
         self._ocr_thread, self._ocr_worker = run_ocr_enhance(
             self, self._doc, self._on_ocr_finished
@@ -1284,6 +1297,16 @@ class DocumentView(QWidget):
     def _on_ocr_finished(self, ocred_count: int, cancelled: bool, errors: list):
         self._ocr_thread = None
         self._ocr_worker = None
+        if self._ocr_closing:
+            # `_shutdown_ocr` cancelled this pass and is waiting, right now,
+            # for exactly this callback so it can go on to close the
+            # document. That document is going away regardless of what OCR
+            # produced, so there is no canvas or panel left worth refreshing,
+            # and the "Save Now?" prompt below is a modal dialog: showing it
+            # here would freeze the close on a question nobody asked, in the
+            # middle of a close that already answered a bigger one. Nothing
+            # further to do.
+            return
         # The OCR pass ran on a private copy and the finished file has just
         # replaced this document's content (see core/ocr_worker.py), so every
         # cached render is stale and the panel/current page must be redrawn
