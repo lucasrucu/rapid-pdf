@@ -169,7 +169,7 @@ def measure(source: Path, paths: dict, profile: Path, runs: int):
                 timings["ocr_start"].append(ms_since(start))
                 start = time.perf_counter()
                 view._ocr_worker.cancel()
-                wait_until(lambda: view._ocr_thread is None)
+                wait_until(lambda active_view=view: active_view._ocr_thread is None)
                 timings["ocr_cancel"].append(ms_since(start))
             else:
                 view.open_search()
