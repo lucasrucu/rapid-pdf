@@ -396,15 +396,16 @@ class ToolBar(QWidget):
         self._fill_btn.set_state(summary.get("fill_color"), empty=summary.get("fill") is False)
         is_rect = active_types == {"rect"}
         line_label = "Border" if is_rect else "Stroke"
-        self._line_btn.set_state(summary.get("stroke_color"), empty=weight == 0, show_none=is_rect,
+        no_border = is_rect and weight == 0
+        self._line_btn.set_state(summary.get("stroke_color"), empty=no_border, show_none=is_rect,
                                  label=line_label)
         self._border_label.setText(line_label)
         self._font_color_btn.set_state(summary.get("font_color"))
-        minimum = 0 if active_types == {"rect"} else 0.5
+        self._weight.setToolTip("Hairline" if active_types == {"line"} and weight == 0 else "")
         with (QSignalBlocker(self._size), QSignalBlocker(self._weight),
               QSignalBlocker(self._opacity_spin), QSignalBlocker(self._opacity_slider)):
             self._size.setValue(3 if size is None else size)
-            self._weight.setValue(-1 if weight is None else max(minimum, weight))
+            self._weight.setValue(-1 if weight is None else weight)
             percent = round(opacity * 100) if opacity is not None else -1
             self._opacity_spin.setValue(percent)
             self._opacity_slider.setValue(percent if percent >= 0 else 50)

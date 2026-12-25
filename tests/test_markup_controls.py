@@ -3,12 +3,12 @@
 import fitz
 import pytest
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
-from ui.canvas import RectAnnotationItem, TextAnnotationItem
+from ui.canvas import LineAnnotationItem, RectAnnotationItem, TextAnnotationItem
 from ui.main_window import MainWindow
 
 
@@ -201,3 +201,14 @@ def test_markup_numeric_editors_do_not_trigger_tool_shortcuts(window, qt_app):
         assert field.value() == expected
     assert item._line_width == 3.5
     assert item._font_size == 18
+
+
+def test_legacy_zero_width_line_is_shown_as_a_hairline(window):
+    canvas, toolbar = window.view._canvas, window.view._toolbar
+    item = LineAnnotationItem(QLineF(20, 20, 100, 100), QColor("black"), .50, 0, 0.0)
+    canvas._attach_item(item)
+    item.setSelected(True)
+    assert toolbar._line_btn.text() == "Black"
+    assert toolbar._weight.value() == 0
+    assert toolbar._weight.toolTip() == "Hairline"
+    assert not toolbar._line_btn._show_none
