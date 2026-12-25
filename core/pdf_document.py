@@ -2260,7 +2260,7 @@ class PDFDocument:
                         if not label_rect.is_empty:
                             self._write_visible_text(
                                 page, label_rect, ann["text"],
-                                ann.get("pdf_font_size", ann.get("font_size", 12)),
+                                ann.get("font_size", 12),
                                 ann.get("font_color", (0.0, 0.0, 0.0)), center=True,
                             )
 
@@ -2284,7 +2284,7 @@ class PDFDocument:
                 elif ann_type == "text" and visible_rect and ann.get("text"):
                     self._write_visible_text(
                         page, visible_rect, ann["text"],
-                        ann.get("pdf_font_size", ann.get("font_size", 12)),
+                        ann.get("font_size", 12),
                         ann.get("color", (0.0, 0.0, 0.0)),
                     )
 

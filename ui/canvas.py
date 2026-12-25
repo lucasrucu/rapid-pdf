@@ -12,7 +12,7 @@ from PySide6.QtCore import (
     QElapsedTimer,
 )
 from PySide6.QtGui import (
-    QPen, QBrush, QColor, QCursor, QPainter, QFont, QFontInfo, QPixmap, QTransform,
+    QPen, QBrush, QColor, QCursor, QPainter, QFont, QPixmap, QTransform,
     QUndoStack, QUndoCommand,
 )
 
@@ -29,6 +29,7 @@ HANDLE_SIZE = 8
 # font, so it has to stop where the box would.
 MIN_FONT_SIZE = 4
 MAX_FONT_SIZE = 144
+LABEL_INSET_POINTS = 3
 
 # Search hits are the accent at two strengths: the hit you are on is a solid
 # wash with an accent outline, the rest are a hint. Both used to be raw RGB,
@@ -157,6 +158,14 @@ class AnnotationBase:
 # Rect-based items
 # ---------------------------------------------------------------------------
 
+def _annotation_font(size_points: int, raster_scale: float) -> QFont:
+    # The graphics scene uses rendered pixels. Keep the selected physical size
+    # when different pages or preferences use different raster resolutions.
+    font = QFont("Arial")
+    font.setPixelSize(max(1, round(size_points * raster_scale)))
+    return font
+
+
 class AnnotationItem(QGraphicsRectItem, AnnotationBase):
     """Base for rectangle-shaped annotation canvas items."""
 
@@ -167,6 +176,7 @@ class AnnotationItem(QGraphicsRectItem, AnnotationBase):
         self.text = ""
         self._font_size = 12
         self._font_color = QColor(0, 0, 0)
+        self._raster_scale = 1.0
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
 
@@ -200,8 +210,7 @@ class AnnotationItem(QGraphicsRectItem, AnnotationBase):
         if self.text:
             d["text"] = self.text
             d["font_size"] = self._font_size
-            d["pdf_font_size"] = QFontInfo(QFont("Arial", self._font_size)).pixelSize() / zoom
-            d["text_inset"] = 6 / zoom
+            d["text_inset"] = LABEL_INSET_POINTS
             fc = self._font_color
             d["font_color"] = (fc.redF(), fc.greenF(), fc.blueF())
         return d
@@ -240,11 +249,12 @@ class AnnotationItem(QGraphicsRectItem, AnnotationBase):
 
     def _draw_text(self, painter: QPainter):
         r = self.rect()
-        if r.width() < 16 or r.height() < 16:
+        inset = LABEL_INSET_POINTS * self._raster_scale
+        inner = r.adjusted(inset, inset, -inset, -inset)
+        if inner.isEmpty():
             return
-        inner = r.adjusted(6, 6, -6, -6)
         painter.save()
-        painter.setFont(QFont("Arial", self._font_size))
+        painter.setFont(_annotation_font(self._font_size, self._raster_scale))
         painter.setPen(QPen(self._font_color))
         painter.drawText(
             inner,
@@ -290,6 +300,7 @@ class HighlightItem(AnnotationItem):
         item.text = self.text
         item._font_size = self._font_size
         item._font_color = QColor(self._font_color)
+        item._raster_scale = self._raster_scale
         return item
 
 
@@ -372,6 +383,7 @@ class RectAnnotationItem(AnnotationItem):
         item.text = self.text
         item._font_size = self._font_size
         item._font_color = QColor(self._font_color)
+        item._raster_scale = self._raster_scale
         return item
 
 
@@ -494,13 +506,15 @@ class LineAnnotationItem(QGraphicsLineItem, AnnotationBase):
 class TextAnnotationItem(QGraphicsTextItem, AnnotationBase):
     """Free-floating text label with configurable font size."""
 
-    def __init__(self, pos: QPointF, text: str, color: QColor, font_size: int, page_num: int):
+    def __init__(self, pos: QPointF, text: str, color: QColor, font_size: int,
+                 page_num: int, raster_scale: float = 1.0):
         super().__init__(text)
         self.page_num = page_num
         self.ann_type = "text"
         self.text = text
         self._color = QColor(color)
         self._font_size = font_size
+        self._raster_scale = raster_scale
         self._apply_style()
         self.setPos(pos)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
@@ -509,7 +523,14 @@ class TextAnnotationItem(QGraphicsTextItem, AnnotationBase):
 
     def _apply_style(self):
         self.setDefaultTextColor(self._color)
-        self.setFont(QFont("Arial", self._font_size))
+        self.document().setDocumentMargin(2 * self._raster_scale)
+        self.setFont(_annotation_font(self._font_size, self._raster_scale))
+
+    def set_raster_scale(self, scale: float):
+        if scale != self._raster_scale:
+            self.prepareGeometryChange()
+            self._raster_scale = scale
+            self._apply_style()
 
     def set_color(self, c: QColor):
         self._color = QColor(c)
@@ -584,12 +605,12 @@ class TextAnnotationItem(QGraphicsTextItem, AnnotationBase):
             "text": self.toPlainText(),
             "color": (self._color.redF(), self._color.greenF(), self._color.blueF()),
             "font_size": self._font_size,
-            "pdf_font_size": QFontInfo(self.font()).pixelSize() / zoom,
         }
 
     def clone(self) -> "TextAnnotationItem":
         return TextAnnotationItem(
-            self.pos(), self.toPlainText(), self._color, self._font_size, self.page_num
+            self.pos(), self.toPlainText(), self._color, self._font_size,
+            self.page_num, self._raster_scale,
         )
 
 
@@ -1111,6 +1132,10 @@ class PDFCanvas(QGraphicsView):
 
     def _attach_item(self, item):
         """Add an item to the scene and its page's annotation list (idempotent)."""
+        if isinstance(item, AnnotationItem):
+            item._raster_scale = self._zoom
+        elif isinstance(item, TextAnnotationItem):
+            item.set_raster_scale(self._zoom)
         if item.scene() is None:
             self._scene.addItem(item)
         lst = self._page_annotations.setdefault(item.page_num, [])
@@ -2123,6 +2148,7 @@ class PDFCanvas(QGraphicsView):
                         j.get("line_width", 2.0),
                     )
                 item.text = j.get("text", "")
+                item._raster_scale = z
                 item._font_size = j.get("font_size", 12)
                 if "font_color" in j:
                     item._font_color = col("font_color")
@@ -2139,7 +2165,7 @@ class PDFCanvas(QGraphicsView):
                 pos = QPointF(r[0] * z, r[1] * z)
                 return TextAnnotationItem(
                     pos, j.get("text", ""), col("color"),
-                    j.get("font_size", 12), page_num,
+                    j.get("font_size", 12), page_num, z,
                 )
         except Exception as e:
             print(f"Reconstruct error ({t}): {e}")
@@ -3035,6 +3061,7 @@ class PDFCanvas(QGraphicsView):
                         self._line_width,
                     )
                     self._temp_item._font_size = self._rect_font_size
+                    self._temp_item._raster_scale = self._zoom
                     self._temp_item._font_color = QColor(self._rect_font_color)
                 else:  # line
                     self._temp_item = LineAnnotationItem(
