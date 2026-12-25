@@ -10,7 +10,7 @@ from PySide6.QtGui import (
 
 from core.pdf_document import source_is_readable
 from core.settings import dialog_start_dir, remember_dialog_dir, settings
-from ui.thumbnails import aspect_ratio_placeholder, draw_thumbnail
+from ui.thumbnails import aspect_ratio_placeholder, draw_thumbnail, visible_thumbnail_items
 from ui.theme import LIGHT
 from ui.scrolling import TrackpadScrollFilter
 from ui.page_commands import ROTATE_ACTIONS, ROTATE_SHORTCUTS, request_rotation
@@ -948,11 +948,8 @@ class PageOrganizer(QWidget):
         if not source_is_readable(src):
             return
         vp = self._list.viewport().rect().adjusted(0, -PREFETCH_PX, 0, PREFETCH_PX)
-        for i in range(self._list.count()):
-            item = self._list.item(i)
-            if item is None or item.data(_RENDERED):
-                continue
-            if not self._list.visualItemRect(item).intersects(vp):
+        for _, item in visible_thumbnail_items(self._list, vp):
+            if item.data(_RENDERED):
                 continue
             src_page = item.data(_SRC_ID)
             if src_page is None or src_page >= src.page_count():

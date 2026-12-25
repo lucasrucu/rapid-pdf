@@ -14,8 +14,28 @@ with logical pixels and broke on any display scaled above 100%: see
 cannot drift apart again.
 """
 
+from bisect import bisect_left
+
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QPixmap, QColor
+
+
+def visible_thumbnail_items(widget, viewport: QRect):
+    """Find visible and prefetched cells in a uniform, vertically scrolled list.
+
+    In both the single-column strip and the wrapped grid, item bottoms are
+    sorted by row. Start at the first one that can intersect the viewport.
+    """
+    rows = range(widget.count())
+    start = bisect_left(rows, viewport.top(),
+                        key=lambda row: widget.visualItemRect(widget.item(row)).bottom())
+    for row in rows[start:]:
+        item = widget.item(row)
+        rect = widget.visualItemRect(item)
+        if rect.top() > viewport.bottom():
+            break
+        if rect.intersects(viewport):
+            yield row, item
 
 
 def fit_size(w: float, h: float, box_w: float, box_h: float) -> tuple[int, int]:

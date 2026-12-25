@@ -28,6 +28,7 @@ import sys
 
 import fitz
 import pytest
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -335,3 +336,56 @@ def test_actual_size_still_means_one_point_to_one_pixel(qt_app, store, tmp_path)
     canvas.actual_size()
     assert canvas.view_scale() * canvas.raster_scale() == pytest.approx(1.0,
                                                                        rel=0.01)
+
+
+def test_a1_raster_follows_its_own_size_after_an_a4_cover(qt_app, store, tmp_path):
+    from ui.canvas import PDFCanvas
+
+    path = tmp_path / "mixed.pdf"
+    with fitz.open() as raw:
+        raw.new_page(width=A4[0], height=A4[1])
+        drawing = raw.new_page(width=A1[0], height=A1[1])
+        rect = fitz.Rect(20, 40, 70, 95)
+        pixels = fitz.Pixmap(fitz.csRGB, (0, 0, 2, 2), False)
+        pixels.clear_with(180)
+        drawing.insert_image(rect, pixmap=pixels)
+        raw.save(path)
+
+    doc = PDFDocument()
+    assert doc.open(str(path))
+    canvas = PDFCanvas()
+    canvas.set_document(doc)
+    canvas.set_page(1, immediate=True)
+
+    assert canvas.raster_scale() == 3.0
+    assert canvas._bg_item.pixmap().width() == A1[0] * 1.5
+    assert canvas.sceneRect().width() == A1[0] * 3.0
+    assert canvas._bg_item.sceneBoundingRect() == canvas.sceneRect()
+    xref = doc.doc[1].get_images()[0][0]
+    item = canvas._lift_embedded_image(xref, rect)
+    assert item is not None
+    assert tuple(item.to_annotation_dict(canvas.raster_scale())["fitz_rect"]) == tuple(rect)
+    assert canvas._bg_item.pixmap().width() == A1[0] * 1.5
+    doc.close()
+
+
+def test_raster_budget_evicts_old_pages_across_documents(qt_app, monkeypatch):
+    from core import pdf_document
+
+    monkeypatch.setattr(pdf_document, "RENDER_CACHE_BYTES", 20_000)
+
+    def render(self, page_num, zoom):
+        pixmap = QPixmap(50, 50)
+        pixmap.fill(QColor("white"))
+        return pixmap
+
+    monkeypatch.setattr(PDFDocument, "render_page", render)
+    first, second = PDFDocument(), PDFDocument()
+    kept = first.render_page_cached(0)
+    second.render_page_cached(0)
+    assert first.render_page_cached(0) is kept  # becomes the most recent entry
+    second.render_page_cached(1)
+    assert (0, 1.5) in first._render_cache
+    assert list(second._render_cache) == [(1, 1.5)]
+    first.close()
+    second.close()

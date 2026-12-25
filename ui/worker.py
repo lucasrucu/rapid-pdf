@@ -496,6 +496,7 @@ class _SearchWorker(QObject):
     """
 
     progressed = Signal(int, int, int)        # generation, pages done, pages total
+    first_matches = Signal(int, str, object)   # generation, term, hits on first matching page
     results = Signal(int, str, object)        # generation, term, [(page, (x0,y0,x1,y1))]
     failed = Signal(int, str, str)            # generation, message, traceback
 
@@ -535,8 +536,8 @@ class _SearchWorker(QObject):
         self._token = token
         return self._doc
 
-    @Slot(int, str)
-    def run_query(self, generation: int, term: str):
+    @Slot(int, str, int)
+    def run_query(self, generation: int, term: str, start_page: int):
         """One search of the whole private document, abandoned the moment a
         newer query has been asked for.
 
@@ -555,23 +556,27 @@ class _SearchWorker(QObject):
                 return
             total = doc.page_count
             hits = []
-            for page_num in range(total):
+            for done in range(total):
                 if not self._state.is_current(generation):
                     return
-                if page_num % SEARCH_PROGRESS_EVERY == 0:
-                    self.progressed.emit(generation, page_num, total)
+                if done % SEARCH_PROGRESS_EVERY == 0:
+                    self.progressed.emit(generation, done, total)
+                page_num = (start_page + done) % total
                 try:
-                    for rect in doc[page_num].search_for(term):
-                        hits.append((page_num,
-                                     (rect.x0, rect.y0, rect.x1, rect.y1)))
+                    found = [(page_num, tuple(rect))
+                             for rect in doc[page_num].search_for(term)]
                 except Exception:
                     # One unreadable page is not a failed search. The old
                     # synchronous code printed here, which in a windowed build
                     # is the same as saying nothing, so it says nothing on
                     # purpose and the other pages still answer.
                     continue
+                if found and not hits:
+                    self.first_matches.emit(generation, term, found)
+                hits.extend(found)
             if not self._state.is_current(generation):
                 return
+            hits.sort(key=lambda hit: hit[0])
             self.results.emit(generation, term, hits)
         except BaseException as e:          # noqa: BLE001 - nothing may vanish
             self.failed.emit(generation, str(e) or e.__class__.__name__,
@@ -592,12 +597,13 @@ class DocumentSearcher(QObject):
     """
 
     progressed = Signal(int, int)             # pages done, pages total
+    first_matches = Signal(str, object)       # term, hits on first matching page
     results_ready = Signal(str, object)       # term, [(page_num, fitz.Rect)]
     failed = Signal(str, str)                 # message, traceback
 
     #: GUI thread to search thread. Queued by Qt because the receiver lives on
     #: another thread, which is exactly the delivery wanted.
-    _request = Signal(int, str)
+    _request = Signal(int, str, int)
 
     def __init__(self, owner=None):
         super().__init__()
@@ -607,6 +613,7 @@ class DocumentSearcher(QObject):
         self._worker = _SearchWorker(self._state)
         self._worker.moveToThread(self._thread)
         self._worker.progressed.connect(self._on_progress)
+        self._worker.first_matches.connect(self._on_first_matches)
         self._worker.results.connect(self._on_results)
         self._worker.failed.connect(self._on_failed)
         self._request.connect(self._worker.run_query)
@@ -640,11 +647,11 @@ class DocumentSearcher(QObject):
 
     # -- queries -------------------------------------------------------
 
-    def search(self, term: str) -> int:
+    def search(self, term: str, start_page: int = 0) -> int:
         """Ask for `term`. Supersedes anything already in flight."""
         generation = self._state.bump()
         self._pending_term = term
-        self._request.emit(generation, term)
+        self._request.emit(generation, term, start_page)
         return generation
 
     def cancel(self):
@@ -684,6 +691,12 @@ class DocumentSearcher(QObject):
         if not self._state.is_current(generation):
             return
         self.progressed.emit(done, total)
+
+    @Slot(int, str, object)
+    def _on_first_matches(self, generation, term, hits):
+        if self._state.is_current(generation):
+            import fitz
+            self.first_matches.emit(term, [(pn, fitz.Rect(*box)) for pn, box in hits])
 
     @Slot(int, str, object)
     def _on_results(self, generation, term, hits):

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+import weakref
 from collections import OrderedDict
 from typing import NamedTuple
 
@@ -36,6 +37,27 @@ MODEL_EMBED_NAME = "rapid_pdf_model.json"
 # still covering the realistic hot pattern: lift + reload + a couple of
 # page-switch round-trips all hit the same page+zoom.
 RENDER_CACHE_MAX = 6
+RENDER_CACHE_BYTES = 256 * 1024 * 1024
+
+# Qt owns the raster backing store. Budget the cached pixels across all
+# documents, including active tabs in different windows. Weak owner references
+# keep a forgotten document from leaving its cached pages in this queue.
+_render_cache_lru: OrderedDict = OrderedDict()
+_render_cache_bytes = 0
+
+
+def _remove_cached_render(owner, key):
+    global _render_cache_bytes
+    _render_cache_bytes -= _render_cache_lru.pop((owner, key), 0)
+    doc = owner()
+    if doc is not None:
+        doc._render_cache.pop(key, None)
+
+
+def _release_cached_renders(owner):
+    for entry_owner, key in list(_render_cache_lru):
+        if entry_owner is owner:
+            _remove_cached_render(owner, key)
 
 # How a save is going to be written. INCREMENTAL appends a new revision to the
 # end of the existing file and leaves every byte already in it alone, which is
@@ -493,11 +515,11 @@ class PDFDocument:
         # correctness regression worse than slowness. See invalidate_* below and
         # the call sites in canvas/main_window.
         self._render_cache: "OrderedDict[tuple, QPixmap]" = OrderedDict()
-        # The raster scale this document's pages are drawn at, decided once from
-        # page geometry on first ask and then never again. None means "not yet
-        # decided"; see render_scale() for why it is settled once and not
-        # recomputed when the setting changes.
+        self._render_cache_owner = weakref.ref(self, _release_cached_renders)
+        # The scene scale stays fixed so marks and undo geometry are stable.
+        # The raster scale can still vary by page in Automatic mode.
         self._render_scale: float | None = None
+        self._render_scale_setting = AUTO
         # An encrypted file that open() reached but could not read, held back
         # from `self.doc` on purpose. `self.doc` means "a document that can be
         # read", and every is_open/render/save path in the app relies on that,
@@ -533,29 +555,37 @@ class PDFDocument:
         fine). Any mutation of the page's content must call invalidate_render_page
         (single page) or invalidate_render_cache (whole doc) first.
         """
+        global _render_cache_bytes
         key = (page_num, self._zoom_key(zoom))
+        cache_key = (self._render_cache_owner, key)
         pix = self._render_cache.get(key)
         if pix is not None:
             self._render_cache.move_to_end(key)   # mark most-recently-used
+            _render_cache_lru.move_to_end(cache_key)
             return pix
         pix = self.render_page(page_num, zoom)
-        # Don't cache an empty/failed render (e.g. doc closed); a later valid
-        # render must not be shadowed by a cached blank.
-        if not pix.isNull():
+        # A single raster may exceed the cache budget with Sharpest selected.
+        # Render it for the current view without evicting other documents.
+        size = pix.width() * pix.height() * max(4, (pix.depth() + 7) // 8)
+        if 0 < size <= RENDER_CACHE_BYTES:
             self._render_cache[key] = pix
-            self._render_cache.move_to_end(key)
-            while len(self._render_cache) > RENDER_CACHE_MAX:
-                self._render_cache.popitem(last=False)   # evict least-recently-used
+            _render_cache_lru[cache_key] = size
+            _render_cache_bytes += size
+            if len(self._render_cache) > RENDER_CACHE_MAX:
+                _remove_cached_render(self._render_cache_owner, next(iter(self._render_cache)))
+            while _render_cache_bytes > RENDER_CACHE_BYTES:
+                _remove_cached_render(*next(iter(_render_cache_lru)))
         return pix
 
     def invalidate_render_page(self, page_num: int):
         """Drop every cached zoom-level for one page (its content changed)."""
         for key in [k for k in self._render_cache if k[0] == page_num]:
-            del self._render_cache[key]
+            _remove_cached_render(self._render_cache_owner, key)
 
     def invalidate_render_cache(self):
         """Drop the whole cache (doc reopened/saved, pages reordered/deleted)."""
-        self._render_cache.clear()
+        for key in list(self._render_cache):
+            _remove_cached_render(self._render_cache_owner, key)
 
     def adopt(self, fitz_doc):
         """Take ownership of an in-memory fitz document (e.g. the Combine
@@ -836,39 +866,27 @@ class PDFDocument:
         return (r.width, r.height)
 
     def render_scale(self) -> float:
-        """The raster scale for THIS document, decided once and then fixed.
+        """The document's stable scene units per PDF point.
 
-        Asked for on the open path, before anything is drawn, and answered from
-        `page.bound()` on the first page, which costs nothing: the page's size
-        is in the PDF's own structure, so no rasterisation is needed to learn
-        it. See core/render_scale.py for the megapixel budget behind the choice
-        and the measurements that set it.
-
-        MEMOISED ON PURPOSE, and the memo is the feature rather than an
-        optimisation. Annotations live in scene space, which is rendered-pixel
-        space, so the scale is baked into the coordinates of every mark on the
-        document and into the undo stack behind them. Changing it while a
-        document is open would mean rescaling all of that in step. So the
-        answer is computed on first use and returned unchanged forever after:
-        the canvas can call this on every page load, a settings change lands on
-        the next tab the user opens, and a save (which reopens the file in
-        place) keeps the scale the markup was drawn against.
-
-        Reset only where a genuinely different document takes this object over:
-        `open`, `adopt` and `close`.
+        Keep the original cover-based choice for annotation geometry, undo and
+        saved zoom. Each page's background raster has its own resolution.
         """
         if self._render_scale is None:
             width, height = self.get_page_size(0)
             try:
-                setting = settings().view.render_scale
+                self._render_scale_setting = settings().view.render_scale
             except Exception:
-                # A settings store that cannot be built must not stop a file
-                # opening. Auto is the default anyway, so this loses nothing
-                # but an explicit override nobody can read.
-                setting = AUTO
+                self._render_scale_setting = AUTO
             self._render_scale = choose_render_scale(
-                width, height, self.page_count(), setting)
+                width, height, self.page_count(), self._render_scale_setting)
         return self._render_scale
+
+    def page_raster_scale(self, page_num: int) -> float:
+        """Choose resolution from this page, with the tab's original preference."""
+        self.render_scale()
+        width, height = self.get_page_size(page_num)
+        return choose_render_scale(width, height, self.page_count(),
+                                   self._render_scale_setting)
 
     @staticmethod
     def _render_page_at_zoom(page, zoom: float) -> QPixmap:

@@ -285,6 +285,7 @@ class DocumentView(QWidget):
         self._search_hits: list = []   # [(page_num, fitz.Rect), ...]
         self._search_index = -1
         self._search_term = None       # term the hits were computed for
+        self._search_start_page = 0
         self._search_timer = QTimer(self)   # search-as-you-type debounce
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
@@ -331,6 +332,7 @@ class DocumentView(QWidget):
         editor_layout.setSpacing(0)
 
         self._page_panel = PagePanel()
+        self._page_panel.set_document(self._doc)
         self._page_panel.set_view(self)
         self._page_panel.page_selected.connect(self._on_page_selected)
         self._page_panel.pages_delete_requested.connect(self._delete_pages)
@@ -825,7 +827,6 @@ class DocumentView(QWidget):
                 return False
         self._reset_revisions()       # freshly opened, in sync with disk
         self._canvas.set_document(self._doc)
-        self._page_panel.set_document(self._doc)
         self._current_page = 0
         # Stale search hits reference the previous document's pages.
         self._search_hits = []
@@ -834,10 +835,8 @@ class DocumentView(QWidget):
         self._invalidate_search_source()
         # A freshly opened file may carry an editable model to restore.
         self._load_saved_annotations()
-        # Always rebuild the panel thumbnails from a markup-baked clone after open.
-        # _load_saved_annotations already does this when it restores a model, but a
-        # file with baked markup and no model (or none to restore) still needs the
-        # panel re-rendered so it matches the page rather than the pre-strip doc.
+        # Populate the panel after loading markup so visible thumbnails only
+        # render once, from the source that will actually be displayed.
         self._refresh_panel_thumbnails()
         self._apply_default_fit()
         self._update_status()
@@ -1033,7 +1032,6 @@ class DocumentView(QWidget):
             return
         self._doc.adopt(merged)       # untitled: first save goes to Save As
         self._canvas.set_document(self._doc)
-        self._page_panel.set_document(self._doc)
         self._current_page = 0
         self._search_hits = []
         self._search_index = -1
@@ -1405,6 +1403,7 @@ class DocumentView(QWidget):
         if self._searcher is None:
             self._searcher = DocumentSearcher(owner=self)
             self._searcher.progressed.connect(self._on_search_progress)
+            self._searcher.first_matches.connect(self._on_first_search_matches)
             self._searcher.results_ready.connect(self._on_search_results)
             self._searcher.failed.connect(self._on_search_failed)
             self._search_source_sent = None
@@ -1444,14 +1443,21 @@ class DocumentView(QWidget):
     def _invalidate_search_source(self):
         """The document changed, so the search thread's copy is stale.
 
-        Called from every place that swaps or edits the live document. Bumping
-        the token is enough: the copy is rebuilt on the next search rather than
-        now, so an edit does not pay for a search nobody has asked for.
+        Invalidate the installed hits as well as any work still in flight.
+        Rebuilding the copy waits until the next search.
         """
         self._search_source_token += 1
-        if self._searcher is not None:
-            self._searcher.cancel()
-            self._search_pending_step = None
+        self._search_timer.stop()
+        self._cancel_search()
+        self._clear_search_results()
+        if self._search_bar.isVisible() and self._search_bar.term().strip():
+            self._search_bar.set_count_text("Press Enter to refresh")
+
+    def _clear_search_results(self):
+        self._search_term = None
+        self._search_hits = []
+        self._search_index = -1
+        self._canvas.clear_search_hits()
 
     def _cancel_search(self):
         """Stop whatever is in flight. Nothing more is delivered for it."""
@@ -1467,24 +1473,23 @@ class DocumentView(QWidget):
         """
         searcher = self._ensure_searcher()
         self._search_pending_step = step
+        self._search_start_page = self._current_page
+        self._clear_search_results()
         self._search_bar.set_count_text("Searching…")
-        searcher.search(term)
+        searcher.search(term, start_page=self._search_start_page)
 
     def _on_search_term_changed(self, term: str):
         # Invalidate cached hits on every edit. Search-as-you-type kicks in
         # from the SECOND character (debounced); a single character would
         # light up half the document, so it only searches on Enter.
-        self._search_term = None
+        self._cancel_search()
+        self._clear_search_results()
+        self._search_bar.set_count_text("")
         term = term.strip()
         if len(term) >= 2:
             self._search_timer.start()   # restart: debounce while typing
             return
         self._search_timer.stop()
-        self._cancel_search()
-        self._search_hits = []
-        self._search_index = -1
-        self._search_bar.set_count_text("")
-        self._canvas.clear_search_hits()
 
     def _run_live_search(self):
         """Debounce landing: search the typed term and jump to the first hit
@@ -1503,7 +1508,16 @@ class DocumentView(QWidget):
         """
         if not self._search_bar.isVisible() or total <= 1:
             return
-        self._search_bar.set_count_text(f"Searching… page {done + 1} of {total}")
+        prefix = "Match found. " if self._search_hits else ""
+        self._search_bar.set_count_text(f"{prefix}Searching {done + 1} of {total} pages…")
+
+    def _on_first_search_matches(self, term: str, hits: list):
+        if (not self._search_bar.isVisible() or term != self._search_bar.term().strip()
+                or self._search_pending_step == -1):
+            return
+        self._search_hits = hits
+        self._search_index = 0
+        self._goto_current_hit(count_complete=False)
 
     def _on_search_results(self, term: str, hits: list):
         """Hits from the search thread, already checked as not stale."""
@@ -1522,7 +1536,7 @@ class DocumentView(QWidget):
         # Land on the first hit at or after the current page, which is the rule
         # a live search and an Enter have always shared.
         start = next((i for i, (pn, _) in enumerate(hits)
-                      if pn >= self._current_page), 0)
+                      if pn >= self._search_start_page), 0)
         self._search_index = start if (step is None or step >= 0) \
             else (start - 1) % n
         self._goto_current_hit()
@@ -1531,6 +1545,7 @@ class DocumentView(QWidget):
         """A search that blew up says so. It used to `print` into a windowed
         build with no console, which is the same as saying nothing."""
         self._search_pending_step = None
+        self._clear_search_results()
         self._search_bar.set_count_text("Search failed")
         report_task_error(self.window(), "Search Error",
                           f"The search could not be finished.\n\n{message}",
@@ -1546,7 +1561,10 @@ class DocumentView(QWidget):
         if term != self._search_term:
             # No hits for this term yet. Ask for them, and remember which way
             # the user wanted to go when they arrive.
-            self._start_search(term, step=delta)
+            if self._searcher is not None and self._searcher.pending_term() == term:
+                self._search_pending_step = delta
+            else:
+                self._start_search(term, step=delta)
             return
         if not self._search_hits:
             return
@@ -1560,10 +1578,11 @@ class DocumentView(QWidget):
             self._search_index = (self._search_index + delta) % n
         self._goto_current_hit()
 
-    def _goto_current_hit(self):
+    def _goto_current_hit(self, count_complete: bool = True):
         """Update the counter and bring the active hit into view."""
         n = len(self._search_hits)
-        self._search_bar.set_count_text(f"{self._search_index + 1} of {n} matches")
+        self._search_bar.set_count_text(f"{self._search_index + 1} of {n} matches"
+                                        if count_complete else "Match found. Searching…")
         page, _ = self._search_hits[self._search_index]
         if page != self._current_page:
             self._current_page = page
@@ -1592,10 +1611,7 @@ class DocumentView(QWidget):
     def _on_search_closed(self):
         self._search_timer.stop()
         self._cancel_search()
-        self._search_hits = []
-        self._search_index = -1
-        self._search_term = None
-        self._canvas.clear_search_hits()
+        self._clear_search_results()
         self._canvas.setFocus()
 
     def delete_key(self):

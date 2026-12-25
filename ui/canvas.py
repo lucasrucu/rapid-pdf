@@ -11,7 +11,7 @@ from PySide6.QtCore import (
     QElapsedTimer,
 )
 from PySide6.QtGui import (
-    QPen, QBrush, QColor, QCursor, QPainter, QFont, QPixmap,
+    QPen, QBrush, QColor, QCursor, QPainter, QFont, QPixmap, QTransform,
     QUndoStack, QUndoCommand,
 )
 
@@ -1095,8 +1095,7 @@ class PDFCanvas(QGraphicsView):
     def _refresh_page_background(self, page_num: int):
         """Re-render the page behind the markup after its content changed."""
         if self._bg_item is not None and self._doc and page_num == self._current_page:
-            self._bg_item.setPixmap(self._doc.render_page_cached(page_num, self._zoom))
-            self._bg_item.update()   # invalidate the item cache so the change shows
+            self._draw_page_background(page_num)
             # The page's text may have moved with its content (a lift, an OCR
             # pass). The word cache is keyed on page+scale, neither of which
             # changed, so it has to be dropped by hand.
@@ -1125,12 +1124,8 @@ class PDFCanvas(QGraphicsView):
 
     def set_document(self, doc):
         self._doc = doc
-        # Settle the raster scale BEFORE anything renders. The document decides
-        # it once from its own page geometry and answers the same way forever
-        # after, so re-entering here (a save reopens the file in place, a strip
-        # or a reload calls this again) cannot move the markup, which is stored
-        # in scene coordinates and therefore in units of this number. See
-        # PDFDocument.render_scale.
+        # Fix the scene units before drawing anything. Background pixmaps can
+        # have different resolutions without changing the existing markup.
         self._zoom = doc.render_scale() if doc else RENDER_SCALE_LADDER[0]
         self._page_annotations.clear()
         self._embedded_images = None
@@ -1643,8 +1638,8 @@ class PDFCanvas(QGraphicsView):
     def actual_size(self):
         """Show the page at 100%: one PDF point to one screen pixel.
 
-        The page is rasterised at self._zoom, so the scene is already that many
-        times nominal size. The view transform has to divide it back out.
+        The scene uses self._zoom units per PDF point. The view transform
+        divides by that scale, independently of the background resolution.
         """
         if self._zoom <= 0:
             return
@@ -1668,21 +1663,14 @@ class PDFCanvas(QGraphicsView):
     def view_scale(self) -> float:
         """How far the view is zoomed, as the scale on its transform.
 
-        NOT `self._zoom`, which is the RASTER scale the page was rendered at
-        and is chosen per document from its page size. This is the number a fit
-        mode sets and Ctrl+wheel changes, so it is the one worth remembering
-        between runs.
-
-        IT IS ONLY MEANINGFUL ALONGSIDE THE RASTER SCALE, which is why
-        `raster_scale` exists and why the saved session records both. The scene
-        is the page rendered at `_zoom`, so the same picture on screen is this
-        number halved when the raster scale doubles. Remember one without the
-        other and a restored tab comes back at the wrong size.
+        This is the number fit modes and Ctrl+wheel change. The saved session
+        also records the document's scene scale so the product still gives the
+        same zoom in screen pixels per PDF point when the file reopens.
         """
         return self.transform().m11()
 
     def raster_scale(self) -> float:
-        """The scale this document's pages are rasterised at. See `view_scale`."""
+        """Scene units per PDF point, stored as raster_scale in saved sessions."""
         return self._zoom
 
     def set_view_scale(self, scale: float):
@@ -2459,27 +2447,7 @@ class PDFCanvas(QGraphicsView):
         self.clear_search_hits()
         self.clear_text_selection()
         self._forget_page_words()
-        # Cached render: page switches that land back on a page+zoom already shown
-        # (back/forth navigation, reload-after-strip, organizer round-trips) reuse
-        # the rasterised pixmap instead of re-rendering an A1 page (~120ms each).
-        # The cache self-invalidates on any content change (lift, save, strip,
-        # reorder, delete) inside PDFDocument, so a stale page can't render.
-        pixmap = self._doc.render_page_cached(page_num, self._zoom)
-        if self._bg_item is None:
-            self._bg_item = self._scene.addPixmap(pixmap)
-            self._bg_item.setZValue(-1)
-            # Cache the rasterised page in ITEM coordinates so per-frame markup
-            # repaints blit a cached tile instead of re-scaling a huge pixmap.
-            # Item (not Device) coordinate cache keeps memory bounded to the native
-            # raster size. DeviceCoordinateCache would balloon to hundreds of MB
-            # when zoomed in on an A1 drawing.
-            self._bg_item.setCacheMode(QGraphicsItem.CacheMode.ItemCoordinateCache)
-            self._bg_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
-        else:
-            self._bg_item.setPixmap(pixmap)
-            self._bg_item.update()   # invalidate the item cache for the new page
-
-        self._scene.setSceneRect(QRectF(pixmap.rect()))
+        self._draw_page_background(page_num)
 
         # Defer the embedded-image scan; computed lazily on first interaction.
         self._embedded_images = None
@@ -2493,6 +2461,23 @@ class PDFCanvas(QGraphicsView):
         self._apply_pending_scroll()
         self._apply_fit_if_active()
         self.page_loaded.emit(page_num)
+
+    def _draw_page_background(self, page_num: int):
+        raster_scale = self._doc.page_raster_scale(page_num)
+        pixmap = self._doc.render_page_cached(page_num, raster_scale)
+        if self._bg_item is None:
+            self._bg_item = self._scene.addPixmap(pixmap)
+            self._bg_item.setZValue(-1)
+            self._bg_item.setShapeMode(QGraphicsPixmapItem.ShapeMode.BoundingRectShape)
+            self._bg_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        else:
+            self._bg_item.setPixmap(pixmap)
+        page_width, page_height = self._doc.get_page_size(page_num)
+        scene_width, scene_height = page_width * self._zoom, page_height * self._zoom
+        if not pixmap.isNull():
+            self._bg_item.setTransform(QTransform.fromScale(
+                scene_width / pixmap.width(), scene_height / pixmap.height()))
+        self._scene.setSceneRect(0, 0, scene_width, scene_height)
 
     def _apply_pending_scroll(self):
         """Position a continuous-scroll page turn at the top/bottom of the new page.
@@ -2649,11 +2634,13 @@ class PDFCanvas(QGraphicsView):
         # rot=0 pages, mirroring the lifted cutout to the opposite side. Must match
         # the same mapping _embedded_image_at uses for the hit-test.
         disp = page.rotation_matrix
-        pdf_to_px = disp * fitz.Matrix(z, z)
-        pr = fitz.Rect(fitz_rect) * pdf_to_px
-        src = QRect(round(pr.x0), round(pr.y0),
-                    max(1, round(pr.width)), max(1, round(pr.height)))
-        pixmap = self._bg_item.pixmap().copy(src) if self._bg_item else QPixmap()
+        pr = fitz.Rect(fitz_rect) * disp * fitz.Matrix(z, z)
+        rect = QRectF(pr.x0, pr.y0, pr.width, pr.height)
+        pixmap = QPixmap()
+        if self._bg_item is not None:
+            src = self._bg_item.mapRectFromScene(rect).toAlignedRect()
+            if src.isValid():
+                pixmap = self._bg_item.pixmap().copy(src)
         if pixmap.isNull():
             try:
                 pixmap = QPixmap()
@@ -2695,6 +2682,7 @@ class PDFCanvas(QGraphicsView):
                     text=fitz.PDF_REDACT_TEXT_NONE,
                     graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                 )
+                self._doc.invalidate_render_page(page_num)
         except Exception as e:
             print(f"Lift image removal failed: {e}")
             return None
@@ -2705,11 +2693,7 @@ class PDFCanvas(QGraphicsView):
         # pixmap. The mid-drag cost is the single unavoidable re-render; what the
         # cache buys is that the NEXT reload of this page (drop_baked_image_items
         # after save, a page-switch back) is free instead of another ~120ms raster.
-        self._bg_item.setPixmap(self._doc.render_page_cached(page_num, self._zoom))
-        self._bg_item.update()   # invalidate item cache so the redacted image clears
-
-        # pr is already in pixel/scene space (computed above via pdf_to_px).
-        rect = QRectF(pr.x0, pr.y0, pr.width, pr.height)
+        self._draw_page_background(page_num)
         item = ImageAnnotationItem(pixmap, image_bytes, rect, page_num)
         self._scene.addItem(item)
         self._page_annotations.setdefault(page_num, []).append(item)
