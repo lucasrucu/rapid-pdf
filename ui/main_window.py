@@ -102,7 +102,7 @@ import uuid
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QMenuBar, QMessageBox, QStatusBar, QApplication,
-    QToolButton, QButtonGroup,
+    QLabel, QToolButton, QButtonGroup,
 )
 from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, QSize, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut, QIcon
@@ -138,6 +138,7 @@ from ui.frameless import FramelessHelper
 from ui.title_bar import TitleBar
 from ui.preferences_dialog import PreferencesDialog
 from ui.page_jump import PageJump
+from ui.shortcuts import ShortcutDialog, TOOL_SHORTCUTS
 from ui.print_support import print_active_document, report_print_result
 from ui.reopen_stack import capture_view, reopen_stack
 from ui.session import recorder
@@ -195,7 +196,7 @@ class MainWindow(QMainWindow):
         # so a window that has not joined would think it was the first.
         self._registry = WindowRegistry.instance()
         self.setAcceptDrops(True)   # PDFs dragged from Explorer: see dropEvent
-        self.setMinimumSize(1100, 720)
+        self.setMinimumSize(700, 460)
         icon_path = app_icon_path()
         if icon_path:
             self.setWindowIcon(QIcon(icon_path))
@@ -670,6 +671,13 @@ class MainWindow(QMainWindow):
         self._page_jump.page_requested.connect(self._on_page_jump)
         self._status.addPermanentWidget(self._page_jump)
 
+        self._zoom_display = QLabel()
+        self._zoom_display.setObjectName("zoomDisplay")
+        self._zoom_display.setAccessibleName("Current zoom")
+        self._zoom_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._zoom_display.setMinimumWidth(self._zoom_display.fontMetrics().horizontalAdvance("1000%") + 10)
+        self._zoom_display.hide()
+        self._status.addPermanentWidget(self._zoom_display)
         self._status.addPermanentWidget(self._build_fit_group())
 
     def _build_chrome_rows(self):
@@ -783,6 +791,7 @@ class MainWindow(QMainWindow):
         ("status_message", "_status_message"),
         ("page_changed", "_on_view_page_changed"),
         ("fit_mode_broken", "_on_fit_mode_broken"),
+        ("zoom_changed", "_update_zoom_display"),
         ("default_fit_requested", "_apply_default_fit"),
     )
 
@@ -818,6 +827,7 @@ class MainWindow(QMainWindow):
             self._disconnect_view(previous)
         if current is None:
             self._page_jump.set_total(0)
+            self._update_zoom_display()
             self._update_title()
             return
         self._connect_view(current)
@@ -826,6 +836,7 @@ class MainWindow(QMainWindow):
         # Re-announces the title, the status line and the page, so all three
         # stop showing the tab that just left.
         current.refresh_chrome()
+        self._update_zoom_display()
 
     def _rebuild_undo_actions(self):
         """Point Edit > Undo / Redo at this WINDOW's history. Once, not per tab.
@@ -879,6 +890,7 @@ class MainWindow(QMainWindow):
 
     def _status_message(self, text: str):
         self._status.showMessage(text)
+        self._status.setAccessibleDescription(text)
 
     def show_status(self, text: str):
         """Put a line in the status bar from outside this window.
@@ -897,11 +909,26 @@ class MainWindow(QMainWindow):
         follows a signal instead of being poked from inside the view.
         """
         view = self.view
+        self._update_zoom_display()
         if view is not None and view.has_document():
             self._page_jump.set_total(view.page_count())
             self._page_jump.set_current_page(page_num)
         else:
             self._page_jump.set_total(0)
+
+    def _update_zoom_display(self):
+        view = self.view
+        if view is None or not view.has_document():
+            self._zoom_display.hide()
+            return
+        percent = round(view.view_scale() * view.raster_scale() * 100)
+        text = f"{percent}%"
+        if text != self._zoom_display.text():
+            self._zoom_display.setText(text)
+            self._zoom_display.setAccessibleDescription(text)
+        mode = self.fit_mode_labels().get(view.fit_mode(), "Manual zoom")
+        self._zoom_display.setToolTip(mode)
+        self._zoom_display.show()
 
     def _build_fit_group(self) -> QWidget:
         """The view-mode control: one icon per mode, exactly one of them active.
@@ -924,6 +951,7 @@ class MainWindow(QMainWindow):
             btn.setObjectName("fitmode")
             btn.setCheckable(True)
             btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             glyph = themed_icon(icon, LIGHT.text_dim) if qtawesome_available() else QIcon()
             if glyph.isNull():
@@ -1042,16 +1070,24 @@ class MainWindow(QMainWindow):
                         self._theme.palette.text))
 
         hm = mb.addMenu("Help")
-        # The version, sitting directly above the control that asks whether it
-        # is the newest one. Disabled because it is a statement, not a command:
-        # "Check for Updates" is the only thing here to press, and the number it
-        # is talking about should be readable without pressing anything.
+        self._shortcut_dialog = None
+        self._add_action(hm, "Keyboard Shortcuts…", self.show_shortcuts, "F1")
+        hm.addSeparator()
+        # Keep the version beside the update command.
         self._version_action = QAction(f"Rapid PDF v{APP_VERSION}", self)
         self._version_action.setEnabled(False)
         hm.addAction(self._version_action)
         self._add_action(hm, "Check for Updates…", self.check_for_updates)
         hm.addSeparator()
         self._add_action(hm, "About Rapid PDF", self._about)
+
+    def show_shortcuts(self):
+        if self._shortcut_dialog is None:
+            self._shortcut_dialog = ShortcutDialog(self)
+            self._shortcut_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._shortcut_dialog.show()
+        self._shortcut_dialog.raise_()
+        self._shortcut_dialog.activateWindow()
 
     # ------------------------------------------------------------------
     # Preferences (see ui/preferences_dialog.py)
@@ -1151,8 +1187,7 @@ class MainWindow(QMainWindow):
         # Window level on purpose: two live views each owning a QShortcut for
         # "v" is ambiguous to Qt, which then routes it to neither. `view` is
         # the front one, so a single shortcut still reaches the right canvas.
-        for key, tool in [("v", "select"), ("h", "pan"), ("r", "rect"),
-                          ("l", "line"), ("t", "text")]:
+        for tool, _, key in TOOL_SHORTCUTS:
             sc = QShortcut(key, self)
             sc.activated.connect(lambda t=tool: self.trigger_tool(t))
         # Alt+Space is the system menu on every Windows window and it stops

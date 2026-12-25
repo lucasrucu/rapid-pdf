@@ -1,3 +1,4 @@
+from math import copysign
 from typing import NamedTuple
 
 import fitz
@@ -136,6 +137,16 @@ class AnnotationBase:
     def set_stroke_color(self, c: QColor): self.set_color(c)
     def set_fill_color(self, c: QColor): pass
     def set_opacity(self, o: float): pass
+
+    def preview_opacity(self, opacity):
+        self._preview_opacity = opacity
+        self._apply_style()
+        self.update()
+
+    def paint_opacity(self):
+        preview = getattr(self, "_preview_opacity", None)
+        return self._opacity if preview is None else preview
+
     def set_fill(self, enabled: bool, color: QColor): pass
     def set_line_width(self, w: float): pass
     def set_font_size(self, size: int): pass
@@ -252,7 +263,7 @@ class HighlightItem(AnnotationItem):
 
     def _apply_style(self):
         c = QColor(self._color)
-        c.setAlphaF(self._opacity)
+        c.setAlphaF(self.paint_opacity())
         self.setPen(QPen(Qt.PenStyle.NoPen))
         self.setBrush(QBrush(c))
 
@@ -298,11 +309,11 @@ class RectAnnotationItem(AnnotationItem):
             self.setPen(QPen(Qt.PenStyle.NoPen))
         else:
             pen_c = QColor(self._stroke)
-            pen_c.setAlphaF(self._opacity)
+            pen_c.setAlphaF(self.paint_opacity())
             self.setPen(QPen(pen_c, self._line_width))
         if self._fill:
             fill_c = QColor(self._fill)
-            fill_c.setAlphaF(self._opacity)
+            fill_c.setAlphaF(self.paint_opacity())
             self.setBrush(QBrush(fill_c))
         else:
             self.setBrush(QBrush(Qt.BrushStyle.NoBrush))
@@ -419,7 +430,7 @@ class LineAnnotationItem(QGraphicsLineItem, AnnotationBase):
 
     def _apply_style(self):
         c = QColor(self._color)
-        c.setAlphaF(self._opacity)
+        c.setAlphaF(self.paint_opacity())
         self.setPen(QPen(c, self._line_width, Qt.PenStyle.SolidLine,
                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
 
@@ -800,10 +811,12 @@ class StyleCommand(_Command):
     def _do_redo(self):
         for it, snap in self._after:
             style_restore(it, snap)
+        self._canvas._on_selection_changed()
 
     def _do_undo(self):
         for it, snap in self._before:
             style_restore(it, snap)
+        self._canvas._on_selection_changed()
 
 
 class LayerOrderCommand(_Command):
@@ -829,6 +842,7 @@ class PDFCanvas(QGraphicsView):
     annotation_changed = Signal()
     selection_changed = Signal(dict)
     page_changed = Signal(int)   # canvas-initiated page turn (continuous scroll)
+    zoom_changed = Signal()
     fit_mode_broken = Signal()   # emitted when the user zooms manually while fit is active
     page_loaded = Signal(int)    # a page render just completed (search bar re-applies hits)
     text_selection_changed = Signal(int)   # characters of page text now selected (0 = none)
@@ -864,8 +878,14 @@ class PDFCanvas(QGraphicsView):
         self._opacity = 0.5
         self._fill_enabled = False
         self._line_width = 2.0
+        self._line_color = QColor(self._stroke_color)
+        self._line_opacity = self._opacity
+        self._standalone_line_width = 2.0
         self._font_size = 12
         self._font_color = QColor(0, 0, 0)
+        self._rect_font_size = self._font_size
+        self._rect_font_color = QColor(self._font_color)
+        self._opacity_preview_items = ()
 
         # Drawing state
         self._drawing = False
@@ -1132,6 +1152,7 @@ class PDFCanvas(QGraphicsView):
         The page-text selection goes with it, which is what makes the selection
         clear on a page change and on a tool change: both go through here.
         """
+        self._clear_opacity_preview()
         self.clear_text_selection()
         if self._rubber_item is not None and self._rubber_item.scene() is not None:
             self._scene.removeItem(self._rubber_item)
@@ -1553,6 +1574,12 @@ class PDFCanvas(QGraphicsView):
         delta = event.pos() - self._last_dbl_vp
         return (abs(delta.x()) + abs(delta.y())) <= TRIPLE_CLICK_SLOP_PX
 
+    def choose_markup_tool(self, tool):
+        self.set_tool(tool)
+        if tool != "select":
+            self._scene.clearSelection()
+        self._on_selection_changed()
+
     def set_tool(self, tool: str):
         self._cancel_interaction()
         self._tool = tool
@@ -1709,6 +1736,7 @@ class PDFCanvas(QGraphicsView):
         self.resetTransform()
         self.scale(scale, scale)
         self._clamp_zoom_to_min()
+        self.zoom_changed.emit()
 
     def _apply_fit_if_active(self):
         """Called after page load or resize. Re-applies the view mode if one is
@@ -1716,65 +1744,130 @@ class PDFCanvas(QGraphicsView):
         fn = FIT_MODES.get(self._fit_mode)
         if fn is not None:
             fn(self)
+        self.zoom_changed.emit()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._apply_fit_if_active()
 
     def _apply_style_change(self, items, fn, text: str):
-        """Apply fn to each item and record one undoable StyleCommand."""
-        if not items:
-            return
-        before = [(it, style_snapshot(it)) for it in items]
-        for it in items:
-            fn(it)
-        after = [(it, style_snapshot(it)) for it in items]
-        self._push(StyleCommand(self, before, after, text))
-        self.annotation_changed.emit()
+        before = [(item, style_snapshot(item)) for item in items]
+        for item in items:
+            fn(item)
+        after = [(item, style_snapshot(item)) for item in items]
+        if before != after:
+            self._push(StyleCommand(self, before, after, text))
+            self.annotation_changed.emit()
+        self._on_selection_changed()
+
+    def _selected_of_type(self, kinds):
+        return [item for item in self._scene.selectedItems() if isinstance(item, kinds)]
 
     def set_stroke_color(self, color: QColor):
-        """Outline color for rectangles / color for lines (the 'Line' control)."""
-        self._stroke_color = QColor(color)
-        items = [i for i in self._scene.selectedItems()
-                 if isinstance(i, (RectAnnotationItem, LineAnnotationItem, HighlightItem))]
-        self._apply_style_change(items, lambda it: it.set_stroke_color(color), "Change line color")
+        items = self._selected_of_type((RectAnnotationItem, LineAnnotationItem, HighlightItem))
+
+        def apply(item):
+            item.set_stroke_color(color)
+            if isinstance(item, RectAnnotationItem) and not item._line_width:
+                item.set_line_width(2.0)
+
+        if not self._scene.selectedItems():
+            if self._tool == "line":
+                self._line_color = QColor(color)
+            else:
+                self._stroke_color = QColor(color)
+                self._line_width = self._line_width or 2.0
+        self._apply_style_change(items, apply, "Change border color")
 
     def set_fill_color(self, color: QColor):
-        """Fill color for rectangles (the 'Fill' control). Picking a color enables fill."""
-        self._fill_color = QColor(color)
-        self._fill_enabled = True
-        items = [i for i in self._scene.selectedItems() if isinstance(i, RectAnnotationItem)]
-        self._apply_style_change(items, lambda it: it.set_fill_color(color), "Change fill color")
+        if not self._scene.selectedItems():
+            self._fill_color = QColor(color)
+            self._fill_enabled = True
+        items = self._selected_of_type(RectAnnotationItem)
+        self._apply_style_change(items, lambda item: item.set_fill_color(color), "Change fill color")
+
+    def preview_opacity(self, opacity):
+        if not self._opacity_preview_items:
+            kinds = (RectAnnotationItem, LineAnnotationItem, HighlightItem)
+            self._opacity_preview_items = tuple(self._selected_of_type(kinds))
+        for item in self._opacity_preview_items:
+            item.preview_opacity(opacity)
+
+    def _clear_opacity_preview(self):
+        for item in self._opacity_preview_items:
+            item.preview_opacity(None)
+        self._opacity_preview_items = ()
 
     def set_opacity(self, opacity: float):
-        self._opacity = opacity
-        items = [i for i in self._scene.selectedItems() if isinstance(i, AnnotationBase)]
-        self._apply_style_change(items, lambda it: it.set_opacity(opacity), "Change opacity")
+        self._clear_opacity_preview()
+        if not self._scene.selectedItems():
+            if self._tool == "line":
+                self._line_opacity = opacity
+            else:
+                self._opacity = opacity
+        items = self._selected_of_type((RectAnnotationItem, LineAnnotationItem, HighlightItem))
+        self._apply_style_change(items, lambda item: item.set_opacity(opacity), "Change opacity")
 
     def set_fill_enabled(self, enabled: bool):
-        self._fill_enabled = enabled
-        items = [i for i in self._scene.selectedItems() if isinstance(i, RectAnnotationItem)]
-        self._apply_style_change(items, lambda it: it.set_fill(enabled, self._fill_color), "Toggle fill")
+        if not self._scene.selectedItems():
+            self._fill_enabled = enabled
+        items = self._selected_of_type(RectAnnotationItem)
+        self._apply_style_change(items, lambda item: item.set_fill(enabled, self._fill_color), "Toggle fill")
+
+    def clear_border(self):
+        items = self._selected_of_type(RectAnnotationItem)
+        if not self._scene.selectedItems() and self._tool == "rect":
+            self._line_width = 0.0
+        self._apply_style_change(items, lambda item: item.set_line_width(0.0), "Remove border")
 
     def set_line_width(self, width: float):
-        self._line_width = width
-        items = [i for i in self._scene.selectedItems()
-                 if isinstance(i, (RectAnnotationItem, LineAnnotationItem))]
-        self._apply_style_change(items, lambda it: it.set_line_width(width), "Change line width")
+        items = self._selected_of_type((RectAnnotationItem, LineAnnotationItem))
+        if not self._scene.selectedItems():
+            if self._tool == "line":
+                self._standalone_line_width = max(0.5, width)
+            else:
+                self._line_width = width
+
+        def apply(item):
+            item.set_line_width(max(0.5, width) if isinstance(item, LineAnnotationItem) else width)
+
+        self._apply_style_change(items, apply, "Change line weight")
 
     def set_font_size(self, size: int):
-        self._font_size = size
-        items = [i for i in self._scene.selectedItems()
-                 if isinstance(i, TextAnnotationItem)
-                 or (isinstance(i, AnnotationItem) and not isinstance(i, ImageAnnotationItem))]
-        self._apply_style_change(items, lambda it: it.set_font_size(size), "Change font size")
+        if not self._scene.selectedItems():
+            if self._tool == "rect":
+                self._rect_font_size = size
+            else:
+                self._font_size = size
+        items = self._selected_of_type((RectAnnotationItem, HighlightItem, TextAnnotationItem))
+        self._apply_style_change(items, lambda item: item.set_font_size(size), "Change font size")
 
     def set_font_color(self, color: QColor):
-        self._font_color = QColor(color)
-        items = [i for i in self._scene.selectedItems()
-                 if isinstance(i, TextAnnotationItem)
-                 or (isinstance(i, AnnotationItem) and not isinstance(i, ImageAnnotationItem))]
-        self._apply_style_change(items, lambda it: it.set_font_color(color), "Change font color")
+        if not self._scene.selectedItems():
+            if self._tool == "rect":
+                self._rect_font_color = QColor(color)
+            else:
+                self._font_color = QColor(color)
+        items = self._selected_of_type((RectAnnotationItem, HighlightItem, TextAnnotationItem))
+        self._apply_style_change(items, lambda item: item.set_font_color(color), "Change text color")
+
+    def edit_selected_label(self):
+        items = self._selected_of_type((RectAnnotationItem, HighlightItem, TextAnnotationItem))
+        if len(items) == 1:
+            self._edit_annotation_label(items[0])
+
+    def _edit_annotation_label(self, item):
+        text, ok = QInputDialog.getMultiLineText(self, "Edit annotation text", "Text", item.text)
+        if not ok or text == item.text:
+            return
+
+        def apply(annotation):
+            annotation.text = text
+            if isinstance(annotation, TextAnnotationItem):
+                annotation.setPlainText(text)
+            annotation.update()
+
+        self._apply_style_change([item], apply, "Edit text")
 
     def delete_selected(self):
         items = [i for i in self._scene.selectedItems() if isinstance(i, AnnotationBase)]
@@ -1899,8 +1992,27 @@ class PDFCanvas(QGraphicsView):
     # ------------------------------------------------------------------
 
     def _on_selection_changed(self):
-        items = [i for i in self._scene.selectedItems() if isinstance(i, AnnotationBase)]
-        self.selection_changed.emit(self._selection_summary(items))
+        self._clear_opacity_preview()
+        items = self._selected_of_type(AnnotationBase)
+        self.selection_changed.emit(self._selection_summary(items) if items else self._markup_defaults())
+
+    def _markup_defaults(self):
+        if self._tool == "rect":
+            return {
+                "stroke_color": self._stroke_color,
+                "fill": self._fill_enabled,
+                "fill_color": self._fill_color if self._fill_enabled else None,
+                "line_width": self._line_width,
+                "opacity": self._opacity,
+                "font_size": self._rect_font_size,
+                "font_color": self._rect_font_color,
+            }
+        if self._tool == "line":
+            return {"stroke_color": self._line_color, "line_width": self._standalone_line_width,
+                    "opacity": self._line_opacity}
+        if self._tool == "text":
+            return {"font_size": self._font_size, "font_color": self._font_color}
+        return {}
 
     @staticmethod
     def _item_stroke_color(it):
@@ -1938,13 +2050,15 @@ class PDFCanvas(QGraphicsView):
 
         return {
             "stroke_color": fold(self._item_stroke_color),
-            "fill_color": fold(lambda i: i._fill if isinstance(i, RectAnnotationItem) else None),
+            "fill_color": fold(lambda i: i._fill if isinstance(i, RectAnnotationItem) else None) if fill else None,
             "fill": fill,
             "opacity": fold(lambda i: getattr(i, "_opacity", None)),
             "line_width": fold(lambda i: getattr(i, "_line_width", None)),
             "font_size": fold(lambda i: getattr(i, "_font_size", None)),
             "font_color": fold(self._item_font_color),
             "types": {i.ann_type for i in items},
+            "count": len(items),
+            "text": getattr(items[0], "text", "") if len(items) == 1 else "",
         }
 
     # ------------------------------------------------------------------
@@ -2893,15 +3007,7 @@ class PDFCanvas(QGraphicsView):
             elif self._tool == "text":
                 existing = self._annotation_at(scene_pos)
                 if isinstance(existing, TextAnnotationItem):
-                    text, ok = QInputDialog.getText(
-                        self, "Edit Text", "Text:", text=existing.toPlainText()
-                    )
-                    if ok:
-                        self._apply_style_change(
-                            [existing],
-                            lambda it: (it.setPlainText(text), setattr(it, "text", text)),
-                            "Edit text",
-                        )
+                    self._edit_annotation_label(existing)
                 else:
                     text, ok = QInputDialog.getText(self, "Add Text", "Enter text:")
                     if ok and text.strip():
@@ -2928,16 +3034,13 @@ class PDFCanvas(QGraphicsView):
                         self._stroke_color, fill, self._opacity, self._current_page,
                         self._line_width,
                     )
-                    self._temp_item._font_size = self._font_size
-                    self._temp_item._font_color = QColor(self._font_color)
+                    self._temp_item._font_size = self._rect_font_size
+                    self._temp_item._font_color = QColor(self._rect_font_color)
                 else:  # line
-                    # A line tool always draws a visible stroke, even if the rect
-                    # border width is currently set to 0 ("No line").
-                    lw = self._line_width if self._line_width > 0 else 2.0
                     self._temp_item = LineAnnotationItem(
                         QLineF(scene_pos, scene_pos),
-                        self._stroke_color, self._opacity, self._current_page,
-                        lw,
+                        self._line_color, self._line_opacity, self._current_page,
+                        self._standalone_line_width,
                     )
 
                 self._scene.addItem(self._temp_item)
@@ -3098,14 +3201,12 @@ class PDFCanvas(QGraphicsView):
                         end = QPointF(self._draw_start.x(), scene_pos.y())
                 self._temp_item.setLine(QLineF(self._draw_start, end))
             else:
-                rect = QRectF(self._draw_start, scene_pos).normalized()
+                end = scene_pos
                 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    side = min(rect.width(), rect.height())
-                    rect = QRectF(
-                        self._draw_start,
-                        QPointF(self._draw_start.x() + side, self._draw_start.y() + side),
-                    )
-                self._temp_item.setRect(rect)
+                    delta = scene_pos - self._draw_start
+                    side = min(abs(delta.x()), abs(delta.y()))
+                    end = self._draw_start + QPointF(copysign(side, delta.x()), copysign(side, delta.y()))
+                self._temp_item.setRect(QRectF(self._draw_start, end).normalized())
 
             # Edge autoscroll while drawing: same logic as during drag
             self._update_edge_autoscroll(event.pos())
@@ -3261,24 +3362,8 @@ class PDFCanvas(QGraphicsView):
         scene_pos = self.mapToScene(event.pos())
         if self._tool == "select":
             item = self._annotation_at(scene_pos)
-            if isinstance(item, TextAnnotationItem):
-                text, ok = QInputDialog.getText(
-                    self, "Edit Text", "Text:", text=item.toPlainText()
-                )
-                if ok:
-                    self._apply_style_change(
-                        [item],
-                        lambda it: (it.setPlainText(text), setattr(it, "text", text)),
-                        "Edit text",
-                    )
-            elif isinstance(item, AnnotationItem) and not isinstance(item, ImageAnnotationItem):
-                text, ok = QInputDialog.getText(
-                    self, "Text", "Text inside shape:", text=item.text
-                )
-                if ok:
-                    self._apply_style_change(
-                        [item], lambda it: setattr(it, "text", text), "Edit text",
-                    )
+            if isinstance(item, (TextAnnotationItem, RectAnnotationItem, HighlightItem)):
+                self._edit_annotation_label(item)
             else:
                 # Not on an annotation: the double-click is aimed at the page's
                 # own text. One word, the way it works everywhere else.
@@ -3356,6 +3441,7 @@ class PDFCanvas(QGraphicsView):
         if self._fit_mode:
             self._fit_mode = None
             self.fit_mode_broken.emit()
+        self.zoom_changed.emit()
         self._mark_interacting()   # fast scaling while zooming, crisp on settle
         event.accept()
 

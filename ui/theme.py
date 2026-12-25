@@ -257,30 +257,91 @@ QPushButton:disabled {{
     border: 1px solid {p.border};
 }}
 
-/* tool-rail buttons: no fill at all until you point at one. Only the active
-   tool is filled, which is the biggest single reduction in chrome here. */
-QPushButton#tool {{
+/* ---- markup rail --------------------------------------------------- */
+QScrollArea#propertiesArea,
+QWidget#propertiesPanel,
+QWidget#markupFieldGroup {{
+    background-color: {p.surface};
+    border: none;
+}}
+QToolButton#markupTool {{
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 8px;
+    padding: 4px 2px;
     color: {p.text_dim};
-    padding: 7px 10px;
-    font-size: 12px;
+    text-align: center;
 }}
-QPushButton#tool:hover {{
+QToolButton#markupTool:hover,
+QToolButton#propertiesToggle:hover {{
     background-color: {p.surface_hover};
-    border: 1px solid transparent;
     color: {p.text};
 }}
-QPushButton#tool:checked {{
+QToolButton#markupTool:checked {{
     background-color: {p.accent};
-    border: 1px solid {p.accent};
+    border-color: {p.accent};
     color: {p.accent_text};
+}}
+QToolButton#propertiesToggle {{
+    background-color: transparent;
+    border-color: transparent;
     font-weight: 600;
 }}
-QPushButton#tool:checked:pressed {{
-    background-color: {p.accent_press};
-    border: 1px solid {p.accent_press};
+QToolButton#markupTool:focus,
+QToolButton#propertiesToggle:focus,
+QToolButton#styleColor:focus,
+QToolButton#editMarkupLabel:focus,
+QToolButton#fitmode:focus {{
+    border: 1px solid {p.text_dim};
+}}
+QLabel#markupScope {{
+    color: {p.text};
+    font-weight: 600;
+    padding-top: 2px;
+}}
+QLabel#markupHint {{
+    color: {p.text_dim};
+    padding: 6px 2px 0;
+}}
+QLabel#zoomDisplay {{
+    color: {p.text};
+    padding: 0 2px;
+}}
+QAbstractSpinBox#markupNumber {{
+    background-color: {p.window};
+    border: 1px solid {p.border};
+    border-radius: 6px;
+    color: {p.text};
+    padding: 4px 4px;
+    min-width: 60px;
+}}
+QAbstractSpinBox#markupNumber:focus {{
+    border-color: {p.text_dim};
+}}
+QSlider#markupOpacitySlider {{
+    background: transparent;
+    border: 1px solid transparent;
+    min-height: 18px;
+}}
+QSlider#markupOpacitySlider:focus {{
+    border-color: {p.text_dim};
+    border-radius: 5px;
+}}
+QSlider#markupOpacitySlider::groove:horizontal {{
+    background: {p.border_strong};
+    height: 4px;
+    border-radius: 2px;
+}}
+QSlider#markupOpacitySlider::sub-page:horizontal {{
+    background: {p.accent};
+    border-radius: 2px;
+}}
+QSlider#markupOpacitySlider::handle:horizontal {{
+    background: {p.accent};
+    border: 1px solid {p.text_dim};
+    border-radius: 6px;
+    width: 12px;
+    margin: -4px 0;
 }}
 
 /* status-bar view-mode group: one segmented control, not four loose buttons.
@@ -333,6 +394,23 @@ QToolButton::menu-indicator {{
     subcontrol-origin: padding;
     subcontrol-position: right center;
     right: 6px;
+}}
+
+QTreeWidget#shortcutReference {{
+    background-color: {p.surface};
+    alternate-background-color: {p.surface_raised};
+    border: 1px solid {p.border};
+    border-radius: 6px;
+}}
+QTreeWidget#shortcutReference::item {{
+    height: 22px;
+}}
+QTreeWidget#shortcutReference QHeaderView::section {{
+    background-color: {p.surface_raised};
+    border: none;
+    border-bottom: 1px solid {p.border};
+    font-weight: 600;
+    padding: 5px 8px;
 }}
 
 /* ---- text inputs / combo boxes ------------------------------------- */

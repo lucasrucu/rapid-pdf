@@ -13,7 +13,7 @@ before you finished. Here the jump happens when you press Enter, once.
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIntValidator
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
 # Wide enough for four digits, which covers anything anyone opens here.
 _BOX_W = 48
@@ -27,13 +27,15 @@ class PageJump(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         self._total = 0
         self._current = 0
 
         self._edit = QLineEdit()
         self._edit.setFixedWidth(_BOX_W)
         self._edit.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self._edit.setToolTip("Go to page  (Ctrl+G)")
+        self._edit.setToolTip("Go to page (Ctrl+G)")
+        self._edit.setAccessibleName("Go to page")
         # Blocks letters and the minus sign at the keystroke, so "abc" and "-4"
         # never reach the box. The range is re-set whenever a document loads.
         self._validator = QIntValidator(1, 1, self)
@@ -42,6 +44,7 @@ class PageJump(QWidget):
         self._edit.editingFinished.connect(self._on_editing_finished)
 
         self._total_label = QLabel()
+        self._total_label.setAccessibleName("Total pages")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 6, 0)
@@ -61,6 +64,7 @@ class PageJump(QWidget):
         has_pages = self._total > 0
         self._validator.setRange(1, max(1, self._total))
         self._total_label.setText(f"of {self._total}" if has_pages else "")
+        self._total_label.setAccessibleDescription(str(self._total))
         self._edit.setEnabled(has_pages)
         self.setVisible(has_pages)
         if not has_pages:

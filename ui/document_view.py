@@ -220,6 +220,7 @@ class DocumentView(QWidget):
     #: active any more. The fit control is window chrome (see the module
     #: docstring), so the event has to cross the seam to reach it.
     fit_mode_broken = Signal()
+    zoom_changed = Signal()
 
     #: A freshly opened document should start in the remembered view mode.
     #: Applying it means checking a status-bar button, which is the window's,
@@ -369,14 +370,17 @@ class DocumentView(QWidget):
         editor_layout.addLayout(canvas_col, stretch=1)
 
         self._toolbar = ToolBar()
-        self._toolbar.tool_changed.connect(self._canvas.set_tool)
+        self._toolbar.tool_changed.connect(self._canvas.choose_markup_tool)
         self._toolbar.line_color_changed.connect(self._canvas.set_stroke_color)
         self._toolbar.fill_color_changed.connect(self._canvas.set_fill_color)
         self._toolbar.fill_cleared.connect(lambda: self._canvas.set_fill_enabled(False))
+        self._toolbar.border_cleared.connect(self._canvas.clear_border)
+        self._toolbar.opacity_previewed.connect(self._canvas.preview_opacity)
         self._toolbar.line_width_changed.connect(self._canvas.set_line_width)
         self._toolbar.opacity_changed.connect(self._canvas.set_opacity)
         self._toolbar.font_size_changed.connect(self._canvas.set_font_size)
         self._toolbar.font_color_changed.connect(self._canvas.set_font_color)
+        self._toolbar.label_requested.connect(self._canvas.edit_selected_label)
         self._canvas.selection_changed.connect(self._toolbar.show_selection)
         editor_layout.addWidget(self._toolbar)
 
@@ -399,6 +403,7 @@ class DocumentView(QWidget):
         # The status bar's fit group listens for this; republish it so the
         # window never has to hold a reference to the canvas.
         self._canvas.fit_mode_broken.connect(self.fit_mode_broken)
+        self._canvas.zoom_changed.connect(self.zoom_changed)
 
     # ------------------------------------------------------------------
     # What the shell asks this view about itself
@@ -2017,9 +2022,9 @@ class DocumentView(QWidget):
     def _update_status(self, extra: str = ""):
         self._update_title()
         if self._doc.doc:
-            name = self._doc.path or "Untitled"
-            base = f"{name}  |  page {self._current_page + 1} of {self._doc.page_count()}"
-            self.status_message.emit(f"{base}  {extra}".strip())
+            page = f"page {self._current_page + 1} of {self._doc.page_count()}"
+            message = extra or self.document_name() or "Untitled"
+            self.status_message.emit(f"{message}  ·  {page}")
         else:
             self.status_message.emit(extra or "Open a PDF to start  (Ctrl+O)")
         # The page box is in the status bar, so the window drives it; it reads
