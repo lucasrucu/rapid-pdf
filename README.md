@@ -31,6 +31,19 @@ Built in Python with PySide6 (Qt6) and PyMuPDF. Tabs in the title bar, several w
 
 ## Quickstart
 
+### Review a drawing set
+
+1. Open the PDF, then zoom in on the detail. The visible area sharpens after
+   the zoom or pan gesture settles.
+2. Open **View → Bookmarks** for the PDF outline. Use `Ctrl+G` to enter a page
+   number or a PDF page label. Use `Alt+Left` and `Alt+Right` to retrace views.
+3. Select text to highlight it or draw an arrow to point to a detail. Use
+   **Style presets** in Properties to reuse a named style.
+4. Use **OCR…** in Find to choose the page scope and English, Spanish, or both.
+   Save after OCR to keep the searchable text layer.
+
+### Run from source
+
 ```bash
 pip install -r requirements.txt
 python main.py            # or: python main.py path/to/file.pdf

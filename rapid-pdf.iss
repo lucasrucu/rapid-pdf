@@ -18,7 +18,7 @@
 ; created has to name what that build actually created.
 #define AppName "RapidPDF"
 #define OldAppName "Rapid PDF"
-#define AppVersion "2.0.0"
+#define AppVersion "2.1.0"
 #define AppPublisher "Lucas Ruiz"
 ; Shown on the wizard and in the Add/Remove Programs entry. The licence
 ; is named here because the uninstall entry is the one place a user

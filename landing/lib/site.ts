@@ -17,7 +17,7 @@
 export const REPO = "lucasrucu/rapid-pdf";
 
 /** The released version the site advertises. The one place to change. */
-export const VERSION = "2.0.0";
+export const VERSION = "2.1.0";
 
 export const LINKS = {
   github: `https://github.com/${REPO}`,
