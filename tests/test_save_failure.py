@@ -163,3 +163,32 @@ def test_the_window_shows_the_reason_and_the_tab_follows_the_new_path(
             view.mark_clean()
         window._force_quit = True
         window.close()
+
+
+def test_save_as_recovers_page_edits_when_both_replacements_fail(pdf_path, monkeypatch):
+    original = open(pdf_path, "rb").read()
+    doc = PDFDocument()
+    assert doc.open(pdf_path)
+    doc.doc.delete_page(0)
+
+    def locked(src, dst):
+        raise PermissionError(32, "Target and backup are both locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", locked)
+        assert not doc.save()
+    recovery_path = doc.path
+    assert recovery_path not in (pdf_path, pdf_path + ".bak")
+    assert recovery_path in doc.last_save_error
+    assert doc.page_count() == 1
+    assert open(pdf_path, "rb").read() == original
+    with fitz.open(recovery_path) as recovery:
+        assert len(recovery) == 1
+        assert recovery[0].get_text().strip() == "page 1"
+
+    save_as = pdf_path + ".recovered.pdf"
+    assert doc.save(save_as)
+    doc.close()
+    with fitz.open(save_as) as recovered:
+        assert len(recovered) == 1
+        assert recovered[0].get_text().strip() == "page 1"

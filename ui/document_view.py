@@ -1259,6 +1259,8 @@ class DocumentView(QWidget):
         from the one they opened. The title and the tab label both follow the
         path, so both are re-read here.
         """
+        if self._doc.last_save_recovered and self._doc.is_open():
+            self._after_successful_save(f"Saved recovery copy to {self._doc.path}")
         QMessageBox.critical(
             self.window(), "Save Error",
             self._doc.last_save_error or "Could not save the PDF.")
@@ -1994,17 +1996,15 @@ class DocumentView(QWidget):
             self._doc.delete_tagged_annotations(pn)
 
     def _load_saved_annotations(self):
-        """If the opened PDF carries our embedded model, rebuild editable objects.
-
-        The baked markup is stripped first so reconstructed items don't render on
-        top of it; it is re-baked on the next save.
-        """
+        """Restore editable markup before removing its native appearances."""
         model = self._doc.read_annotation_model()
-        if not model:
+        if model is None:
+            return
+        if not self._canvas.load_annotation_model(model):
+            self._doc.retain_native_annotations()
             return
         for pn in range(self._doc.page_count()):
             self._doc.delete_tagged_annotations(pn)
-        self._canvas.load_annotation_model(model)
         self._canvas.reload_current_page()
         # (The caller, open_path, rebuilds the left-panel thumbnails from a clone
         # with these restored overlays baked in, so pages that aren't the current

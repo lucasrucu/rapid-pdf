@@ -30,6 +30,7 @@ RAPID_PDF_TAG = "rapid-pdf"
 # Name of the embedded file that carries the editable annotation model, so a
 # document saved by rapid-pdf reopens with its objects still movable/editable.
 MODEL_EMBED_NAME = "rapid_pdf_model.json"
+_RETAINED_ANNOTATION_KEY = "RapidPDFRetained"
 
 # How many rendered page pixmaps to keep in the LRU cache. A1 drawings rasterise
 # to large QPixmaps (a 2384x1684pt page at zoom 1.5 is ~3576x2526 px ≈ 36 MB of
@@ -483,6 +484,8 @@ class PDFDocument:
         # None. Set on every failure and cleared at the top of every save, so
         # the caller reads it immediately after a False and never later.
         self.last_save_error: str | None = None
+        self.last_save_recovered = False
+        self._preserve_unmodeled_annotations = False
         # Why the last open() returned False, in words fit to show a user, or
         # None. Same contract as last_save_error: read it straight after a False.
         self.last_open_error: str | None = None
@@ -847,6 +850,7 @@ class PDFDocument:
         self.invalidate_render_cache()
         self._render_scale = None
         self._structure_changed = False
+        self._preserve_unmodeled_annotations = False
 
     def is_open(self) -> bool:
         """Whether there is a document here that can still be read.
@@ -1166,7 +1170,8 @@ class PDFDocument:
         out loud. If the finished file cannot be swapped over the original (it
         is open in Acrobat, it is read-only, a sync client has it locked, or
         another Rapid PDF window is holding it), the new content is salvaged
-        next to it as `<name>.pdf.bak` so no work is lost.
+        next to it as `<name>.pdf.bak` or kept at the temporary path if both
+        destinations are blocked.
 
         THAT SALVAGE USED TO BE SILENT. `save()` returned False, the window
         said "Could not save the PDF", and `self.path` was left naming the
@@ -1200,6 +1205,7 @@ class PDFDocument:
         """
         self.last_save_error = None
         self.last_save_blocked_by_signature = False
+        self.last_save_recovered = False
         if not self.doc or not (self.path or path):
             self.last_save_error = "There is no document to save."
             return False
@@ -1240,7 +1246,9 @@ class PDFDocument:
                               encryption=fitz.PDF_ENCRYPT_KEEP)
             elif is_same:
                 dir_path = os.path.dirname(os.path.abspath(target))
-                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False, dir=dir_path) as tf:
+                with tempfile.NamedTemporaryFile(
+                    prefix="RapidPDF-recovery-", suffix=".pdf", delete=False, dir=dir_path,
+                ) as tf:
                     tmp_path = tf.name
                 # If this write raises, the outer except cleans up tmp_path (the
                 # doc is still open and untouched, so the save simply fails safely).
@@ -1259,40 +1267,29 @@ class PDFDocument:
                     # already exists on Windows, which can leave a truncated,
                     # corrupt original if the process dies mid-copy.
                     os.replace(tmp_path, target)
-                except Exception as move_err:
-                    # Couldn't swap the new file in; salvage the new content so no
-                    # work is lost. Reopen from the .bak so the document stays live.
-                    bak = target + ".bak"
+                except OSError as move_err:
+                    # Keep the completed rewrite even when both destinations
+                    # are locked. Reopen that copy so page edits remain live.
+                    recovery = target + ".bak"
                     try:
-                        os.replace(tmp_path, bak)
-                        self.doc = fitz.open(bak)
-                        # Adopt it. The live document IS this file now, so
-                        # letting `path` keep naming the original is what makes
-                        # the two diverge without anybody being told.
-                        self.path = bak
-                        raise RuntimeError(
-                            f"Could not overwrite:\n{target}\n\n"
-                            f"Your work was saved to:\n{bak}\n\n"
-                            "That file is now the open document. The original "
-                            "is unchanged. Close whatever is holding it (another "
-                            "window, Acrobat, a sync client) and use Save As to "
-                            "put this back over it."
-                        ) from move_err
-                    except RuntimeError:
-                        raise
-                    except Exception as bak_err:
-                        print(f"Save recovery error: {bak_err}")
-                        # Last resort: try reopening the original (unchanged on disk).
-                        try:
-                            self.doc = fitz.open(target)
-                        except Exception:
-                            pass
-                        raise RuntimeError(
-                            f"Could not overwrite:\n{target}\n\n"
-                            "The edits could not be written anywhere and are "
-                            "still only in this window. Use Save As to put them "
-                            "somewhere writable before closing it."
-                        ) from move_err
+                        os.replace(tmp_path, recovery)
+                    except OSError:
+                        recovery = tmp_path
+                    tmp_path = None  # the completed PDF is now a recovery file
+                    self.path = recovery
+                    try:
+                        self._reopen_after_write(recovery)
+                    except Exception as reopen_error:
+                        print(f"Recovery file could not reopen: {reopen_error}")
+                    self.last_save_recovered = self.is_open()
+                    next_step = ("That file is now the open document. " if self.last_save_recovered
+                                 else "Open that file to continue editing. ")
+                    raise RuntimeError(
+                        f"Could not overwrite:\n{target}\n\n"
+                        f"Your work was saved to:\n{recovery}\n\n"
+                        f"{next_step}Close whatever is holding the original "
+                        "and use Save As to replace it."
+                    ) from move_err
                 # Reopen the freshly written file as the live document. An
                 # encrypted file that was unlocked in this session comes back
                 # LOCKED, because the file on disk still is: nothing here holds
@@ -1536,6 +1533,7 @@ class PDFDocument:
                 clone.insert_pdf(self.doc)
                 writer = PDFDocument()
                 writer.doc = clone           # reuse write_annotations on the clone
+                writer._preserve_unmodeled_annotations = self._preserve_unmodeled_annotations
                 try:
                     for pn, dicts in dicts_by_page.items():
                         if dicts and 0 <= pn < len(clone):
@@ -2003,16 +2001,58 @@ class PDFDocument:
                 except Exception:
                     pass
             self.doc.embfile_add(MODEL_EMBED_NAME, data)
+            self._preserve_unmodeled_annotations = False
         except Exception as e:
             print(f"Embed model error: {e}")
 
-    def read_annotation_model(self) -> dict | None:
-        """Return the embedded editable annotation model, or None if absent.
+    def _annotation_model_is_valid(self, model) -> bool:
+        def scalar(value):
+            return type(value) in (int, float) and abs(value) <= 1e9
 
-        If the file carries more than one copy (a stale duplicate from an older
-        save), pick the richest (the one describing the most annotations) so a
-        leftover earlier copy can never override the latest saved markup.
-        """
+        def vector(value, size):
+            return isinstance(value, list) and len(value) == size and all(map(scalar, value))
+
+        if not isinstance(model, dict) or model.get("version") != 1:
+            return False
+        pages = model.get("pages")
+        if not isinstance(pages, dict):
+            return False
+        for page_id, items in pages.items():
+            try:
+                page_num = int(page_id)
+            except (ValueError, TypeError):
+                return False
+            if (str(page_num) != page_id or not 0 <= page_num < len(self.doc)
+                    or not isinstance(items, list)):
+                return False
+            for item in items:
+                if not isinstance(item, dict):
+                    return False
+                kind = item.get("type")
+                if kind == "line":
+                    if not vector(item.get("p1"), 2) or not vector(item.get("p2"), 2):
+                        return False
+                elif kind in ("rect", "highlight", "text"):
+                    if not vector(item.get("rect"), 4):
+                        return False
+                else:
+                    return False
+                for key in ("color", "font_color", "stroke_color", "fill_color"):
+                    if key in item and (not vector(item[key], 3)
+                                        or not all(0 <= v <= 1 for v in item[key])):
+                        return False
+                opacity = item.get("opacity", 1)
+                width = item.get("line_width", 2)
+                size = item.get("font_size", 12)
+                if (not scalar(opacity) or not 0 <= opacity <= 1
+                        or not scalar(width) or width < 0
+                        or type(size) is not int or not 1 <= size <= 144
+                        or not isinstance(item.get("text", ""), str)):
+                    return False
+        return True
+
+    def read_annotation_model(self) -> dict | None:
+        """Use the richest valid model, leaving native markup if none validates."""
         if not self.doc:
             return None
         best, best_count = None, -1
@@ -2020,13 +2060,26 @@ class PDFDocument:
             try:
                 data = self.doc.embfile_get(name)
                 model = json.loads(bytes(data).decode("utf-8"))
+                if not self._annotation_model_is_valid(model):
+                    continue
             except Exception as e:
                 print(f"Read model error ({name}): {e}")
                 continue
-            count = sum(len(v) for v in model.get("pages", {}).values())
+            count = sum(len(items) for items in model["pages"].values())
             if count > best_count:
                 best, best_count = model, count
+        self._preserve_unmodeled_annotations = best is None
         return best
+
+    def retain_native_annotations(self):
+        """Preserve PDF markup when its editable items cannot be restored."""
+        self._preserve_unmodeled_annotations = True
+
+    def _model_annotations(self, page):
+        return [annot for annot in page.annots()
+                if annot.info.get("title") == RAPID_PDF_TAG
+                and self.doc.xref_get_key(annot.xref, _RETAINED_ANNOTATION_KEY)
+                != ("bool", "true")]
 
     def delete_tagged_annotations(self, page_num: int):
         """Strip rapid-pdf's baked annotations from a page.
@@ -2034,8 +2087,9 @@ class PDFDocument:
         Used on open so reconstructed editable items don't double-render on top of
         the markup that was baked into the file on the previous save.
 
-        THE TAG IS THE ONLY THING IT MATCHES ON, and that is what keeps files
-        written by older versions working. Highlights used to be baked as filled
+        The title tag keeps files written by older versions working. Native
+        appearances preserved after opening without a usable model are exempt.
+        Highlights used to be baked as filled
         Square annotations and are now baked as real Highlight text markup;
         both carry `title == RAPID_PDF_TAG`, so a document saved by 1.9.0 or
         earlier is still stripped, still rebuilt from its embedded JSON model
@@ -2046,11 +2100,41 @@ class PDFDocument:
         if not self.doc or page_num >= len(self.doc):
             return
         page = self.doc[page_num]
-        for a in list(page.annots()):
-            if a.info.get("title") == RAPID_PDF_TAG:
-                page.delete_annot(a)
+        for annot in self._model_annotations(page):
+            page.delete_annot(annot)
         # Baked markup just stripped from this page → its cached render is stale.
         self.invalidate_render_page(page_num)
+
+    @staticmethod
+    def _write_visible_text(page, bounds, text, font_size, color, *, center=False):
+        """Write an upright, borderless label in visible page coordinates."""
+        if bounds.is_empty or bounds.is_infinite:
+            return
+        if center:
+            line_count = 0
+            for paragraph in text.split("\n"):
+                line = ""
+                for word in paragraph.split():
+                    candidate = f"{line} {word}" if line else word
+                    if line and fitz.get_text_length(candidate, fontsize=font_size) > bounds.width:
+                        line_count += 1
+                        line = word
+                    else:
+                        line = candidate
+                line_count += 1
+            text_height = (line_count + 0.2) * font_size * 1.2
+            top_padding = max(0, (bounds.height - text_height) / 2)
+            bounds = fitz.Rect(bounds.x0, bounds.y0 + top_padding, bounds.x1, bounds.y1)
+        rect = bounds * page.derotation_matrix if page.rotation else bounds
+        label = page.add_freetext_annot(
+            rect, text,
+            fontsize=font_size,
+            text_color=color,
+            rotate=page.rotation,
+            align=fitz.TEXT_ALIGN_CENTER if center else fitz.TEXT_ALIGN_LEFT,
+        )
+        label.set_info(title=RAPID_PDF_TAG)
+        label.update()
 
     def write_annotations(self, page_num: int, annotations: list):
         """Replace all rapid-pdf-tagged annotations on this page with the given list.
@@ -2070,10 +2154,13 @@ class PDFDocument:
         # Page content is about to change (markup rewritten) → drop its cache.
         self.invalidate_render_page(page_num)
 
-        # Remove only our tagged annotations
-        to_delete = [a for a in page.annots() if a.info.get("title") == RAPID_PDF_TAG]
-        for a in to_delete:
-            page.delete_annot(a)
+        for annot in self._model_annotations(page):
+            if self._preserve_unmodeled_annotations:
+                # These have no editable counterpart. Keep their appearance and
+                # author through this save and through subsequent reopenings.
+                self.doc.xref_set_key(annot.xref, _RETAINED_ANNOTATION_KEY, "true")
+            else:
+                page.delete_annot(annot)
 
         for ann in annotations:
             ann_type = ann.get("type")
@@ -2137,18 +2224,23 @@ class PDFDocument:
                     annot = page.add_rect_annot(rect)
                     stroke = ann.get("stroke_color") or color or (0.0, 0.0, 0.0)
                     fill = ann.get("fill_color")
-                    colors = {"stroke": stroke}
-                    if fill:
-                        colors["fill"] = fill
-                    annot.set_colors(colors)
+                    width = ann.get("line_width", 2)
+                    # PDF treats a stroked path with width zero as a hairline.
+                    # An empty stroke color generates a fill-only appearance.
+                    annot.set_colors(stroke=stroke if width > 0 else [], fill=fill)
                     annot.set_opacity(opacity)
-                    annot.set_border(width=ann.get("line_width", 2))
-                    info = annot.info
-                    info["title"] = RAPID_PDF_TAG
-                    if ann.get("text"):
-                        info["content"] = ann["text"]
-                    annot.set_info(info)
+                    annot.set_border(width=width)
+                    annot.set_info(title=RAPID_PDF_TAG, content=ann.get("text", ""))
                     annot.update()
+                    if ann.get("text"):
+                        padding = ann.get("text_inset", 4)
+                        label_rect = visible_rect + (padding, padding, -padding, -padding)
+                        if not label_rect.is_empty:
+                            self._write_visible_text(
+                                page, label_rect, ann["text"],
+                                ann.get("pdf_font_size", ann.get("font_size", 12)),
+                                ann.get("font_color", (0.0, 0.0, 0.0)), center=True,
+                            )
 
                 elif ann_type == "line":
                     p1 = ann.get("p1")
@@ -2167,24 +2259,12 @@ class PDFDocument:
                         annot.set_info(info)
                         annot.update()
 
-                elif ann_type == "text":
-                    text = ann.get("text", "")
-                    font_size = ann.get("font_size", 12)
-                    color = ann.get("color", (0.0, 0.0, 0.0))
-                    if rect and text:
-                        if rect.is_empty or rect.is_infinite:
-                            print(f"Annotation write skipped (text): degenerate rect {rect}")
-                            continue
-                        annot = page.add_freetext_annot(
-                            rect, text,
-                            fontsize=font_size,
-                            text_color=color,
-                            fill_color=None,
-                        )
-                        info = annot.info
-                        info["title"] = RAPID_PDF_TAG
-                        annot.set_info(info)
-                        annot.update()
+                elif ann_type == "text" and visible_rect and ann.get("text"):
+                    self._write_visible_text(
+                        page, visible_rect, ann["text"],
+                        ann.get("pdf_font_size", ann.get("font_size", 12)),
+                        ann.get("color", (0.0, 0.0, 0.0)),
+                    )
 
                 elif ann_type == "image":
                     image_bytes = ann.get("image_bytes")

@@ -30,6 +30,7 @@ the verification depends on IS covered, by asserting the original bytes survive
 the save untouched as a prefix of the new file.
 """
 
+import json
 import os
 
 import fitz
@@ -384,7 +385,6 @@ def test_highlight_text_reaches_the_pdf_and_not_only_the_sidecar(plain_pdf):
 
 
 def test_a_rect_annotation_still_carries_its_text(plain_pdf):
-    """The branch that was already right, pinned so it stays right."""
     doc = opened(plain_pdf)
     doc.write_annotations(0, [{
         "type": "rect", "fitz_rect": fitz.Rect(50, 50, 150, 100),
@@ -395,6 +395,8 @@ def test_a_rect_annotation_still_carries_its_text(plain_pdf):
     written = annots_of(plain_pdf)
     assert written[0]["subtype"] == SQUARE_SUBTYPE
     assert written[0]["content"] == "rect note"
+    assert written[1]["subtype"] == "FreeText"
+    assert written[1]["content"] == "rect note"
 
 
 def test_a_highlight_lands_centred_on_the_rect_it_was_drawn_at(plain_pdf):
@@ -665,9 +667,12 @@ def test_rewriting_the_model_leaves_exactly_one_copy(plain_pdf):
     """A stale second copy would let an OLD set of annotations win on reopen."""
     doc = opened(plain_pdf)
     for n in range(3):
-        doc.write_annotation_model({"version": 1, "pages": {"0": [{"n": n}]}})
+        model = {"version": 1, "pages": {"0": [
+            {"type": "highlight", "rect": [10, 10, 50, 30], "text": str(n)}
+        ]}}
+        doc.write_annotation_model(model)
     assert doc.doc.embfile_names().count(MODEL_EMBED_NAME) == 1
-    assert doc.read_annotation_model()["pages"]["0"][0]["n"] == 2
+    assert doc.read_annotation_model() == model
     doc.close()
 
 
@@ -703,3 +708,68 @@ def test_search_text_finds_hits_on_every_page(plain_pdf):
     assert doc.search_text("") == []
     assert doc.search_text("nothing here at all") == []
     doc.close()
+
+
+def test_rectangle_label_renders_in_color_without_a_border(plain_pdf):
+    doc = opened(plain_pdf)
+    doc.write_annotations(0, [{
+        "type": "rect", "fitz_rect": fitz.Rect(100, 120, 300, 220),
+        "text": "Valve tag", "font_size": 22, "font_color": (1, 0, 0),
+        "stroke_color": (0, 0, 1), "line_width": 0, "fill_color": (1, 1, 0),
+    }])
+    assert doc.save()
+    doc.close()
+    with fitz.open(plain_pdf) as saved:
+        page = saved[0]
+        square, label = list(page.annots())
+        assert square.colors["stroke"] == []
+        appearance = saved.xref_get_key(label.xref, "DA")[1].split()
+        assert appearance[:4] == ["1", "0", "0", "rg"]
+        assert float(appearance[-2]) == 22
+        pixels = page.get_pixmap(clip=fitz.Rect(100, 120, 300, 220))
+        assert any(r > 200 and g < 50 and b < 50
+                   for r, g, b in zip(pixels.samples[0::3], pixels.samples[1::3], pixels.samples[2::3]))
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_standalone_label_stays_upright_and_unclipped_on_saved_rotated_pages(tmp_path, rotation):
+    path = tmp_path / "labels.pdf"
+    with fitz.open() as raw:
+        for angle in (0, rotation):
+            raw.new_page(width=250, height=250).set_rotation(angle)
+        raw.save(path)
+    doc = opened(path)
+    bounds = fitz.Rect(40, 40, 140, 70)
+    for page in (0, 1):
+        doc.write_annotations(page, [{
+            "type": "text", "fitz_rect": bounds, "text": "Upright", "font_size": 20,
+        }])
+    assert doc.save()
+    doc.close()
+    with fitz.open(path) as saved:
+        reference = saved[0].get_pixmap(clip=bounds).samples
+        assert b"\x00" in reference
+        assert saved[1].get_pixmap(clip=bounds).samples == reference
+
+
+@pytest.mark.parametrize("invalid_model", [
+    [], {"version": 1, "pages": []}, {"version": 1, "pages": {"0": None}},
+    {"version": 1, "pages": {"0": [{"type": "rect", "rect": [0, 0, "wide", 30]}]}},
+])
+def test_a_malformed_model_preserves_native_appearances_through_save(plain_pdf, invalid_model):
+    doc = opened(plain_pdf)
+    doc.write_annotations(0, [highlight((50, 50, 150, 100), text="existing note")])
+    doc.doc.embfile_add(MODEL_EMBED_NAME, json.dumps(invalid_model).encode("utf-8"))
+    assert doc.read_annotation_model() is None
+    doc.write_annotations(0, [highlight((50, 110, 150, 140), text="new note")])
+    doc.write_annotation_model({"version": 1, "pages": {"0": [
+        {"type": "highlight", "rect": [50, 110, 150, 140], "text": "new note"}
+    ]}})
+    assert doc.save()
+    doc.close()
+    assert [a["content"] for a in annots_of(plain_pdf)] == ["existing note", "new note"]
+    reopened = opened(plain_pdf)
+    assert reopened.read_annotation_model() is not None
+    reopened.delete_tagged_annotations(0)
+    assert [a.info["content"] for a in reopened.doc[0].annots()] == ["existing note"]
+    reopened.close()

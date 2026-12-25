@@ -11,7 +11,7 @@ from PySide6.QtCore import (
     QElapsedTimer,
 )
 from PySide6.QtGui import (
-    QPen, QBrush, QColor, QCursor, QPainter, QFont, QPixmap, QTransform,
+    QPen, QBrush, QColor, QCursor, QPainter, QFont, QFontInfo, QPixmap, QTransform,
     QUndoStack, QUndoCommand,
 )
 
@@ -189,6 +189,8 @@ class AnnotationItem(QGraphicsRectItem, AnnotationBase):
         if self.text:
             d["text"] = self.text
             d["font_size"] = self._font_size
+            d["pdf_font_size"] = QFontInfo(QFont("Arial", self._font_size)).pixelSize() / zoom
+            d["text_inset"] = 6 / zoom
             fc = self._font_color
             d["font_color"] = (fc.redF(), fc.greenF(), fc.blueF())
         return d
@@ -571,6 +573,7 @@ class TextAnnotationItem(QGraphicsTextItem, AnnotationBase):
             "text": self.toPlainText(),
             "color": (self._color.redF(), self._color.greenF(), self._color.blueF()),
             "font_size": self._font_size,
+            "pdf_font_size": QFontInfo(self.font()).pixelSize() / zoom,
         }
 
     def clone(self) -> "TextAnnotationItem":
@@ -757,15 +760,21 @@ class NudgeCommand(MoveCommand):
 
     def __init__(self, canvas, items, dx, dy):
         super().__init__(canvas, items, dx, dy, text="Nudge")
+        owner = canvas.revision_owner()
+        self._starts_from_saved_state = owner is not None and not owner.is_dirty()
 
     def id(self) -> int:
         return 0x4E5544  # "NUD"
 
     def mergeWith(self, other) -> bool:
-        if set(map(id, self._items)) != set(map(id, other._items)):
+        if (other._starts_from_saved_state
+                or set(self._items) != set(other._items)):
             return False
         self._dx += other._dx
         self._dy += other._dy
+        # Qt applied the new command before merging it into this one. Only
+        # one command remains, so only one revision can be undone or redone.
+        self._canvas.note_revision(-1)
         return True
 
 
@@ -795,6 +804,21 @@ class StyleCommand(_Command):
     def _do_undo(self):
         for it, snap in self._before:
             style_restore(it, snap)
+
+
+class LayerOrderCommand(_Command):
+    def __init__(self, canvas, before, after, text):
+        super().__init__(canvas, text)
+        self._before = before
+        self._after = after
+
+    def _do_redo(self):
+        for item, z in self._after:
+            item.setZValue(z)
+
+    def _do_undo(self):
+        for item, z in self._before:
+            item.setZValue(z)
 
 
 # ---------------------------------------------------------------------------
@@ -1841,26 +1865,34 @@ class PDFCanvas(QGraphicsView):
         self._push(AddItemsCommand(self, pasted, "Paste"))
         self.annotation_changed.emit()
 
+    def _ordered_annotations(self, page_num: int) -> list:
+        return sorted(self._page_annotations.get(page_num, []), key=lambda item: item.zValue())
+
+    def _change_layer_order(self, to_front: bool):
+        items = self._ordered_annotations(self._current_page)
+        selected = [item for item in items if item.isSelected()]
+        rest = [item for item in items if not item.isSelected()]
+        order = rest + selected if to_front else selected + rest
+        if order == items:
+            return
+        before = [(item, item.zValue()) for item in items]
+        # Above the page background (-1) and below new items (0).
+        after = [(item, (index + 1) / (len(order) + 1) - 1)
+                 for index, item in enumerate(order)]
+        for item, z in after:
+            item.setZValue(z)
+        text = "Bring to Front" if to_front else "Send to Back"
+        self._push(LayerOrderCommand(self, before, after, text))
+        self.annotation_changed.emit()
+
     def bring_to_front(self):
-        for item in self._scene.selectedItems():
-            if isinstance(item, AnnotationBase):
-                others = [i for i in self._page_annotations.get(self._current_page, [])
-                          if i is not item]
-                max_z = max((i.zValue() for i in others), default=0)
-                item.setZValue(max_z + 1)
+        self._change_layer_order(to_front=True)
 
     def send_to_back(self):
-        for item in self._scene.selectedItems():
-            if isinstance(item, AnnotationBase):
-                others = [i for i in self._page_annotations.get(self._current_page, [])
-                          if i is not item]
-                min_z = min((i.zValue() for i in others), default=0)
-                # Stay above the background (z=-1)
-                item.setZValue(max(min_z - 1, -0.5))
+        self._change_layer_order(to_front=False)
 
     def get_all_annotation_dicts(self, page_num: int) -> list:
-        return [item.to_annotation_dict(self._zoom)
-                for item in self._page_annotations.get(page_num, [])]
+        return [item.to_annotation_dict(self._zoom) for item in self._ordered_annotations(page_num)]
 
     # ------------------------------------------------------------------
     # Selection → properties panel sync
@@ -1947,7 +1979,8 @@ class PDFCanvas(QGraphicsView):
     def export_annotation_model(self) -> dict:
         """Serialize every page's editable annotations for embedding in the PDF."""
         pages: dict[str, list] = {}
-        for page_num, items in self._page_annotations.items():
+        for page_num in self._page_annotations:
+            items = self._ordered_annotations(page_num)
             out = [j for j in (self._item_to_json(it) for it in items) if j is not None]
             if out:
                 pages[str(page_num)] = out
@@ -1998,22 +2031,19 @@ class PDFCanvas(QGraphicsView):
             print(f"Reconstruct error ({t}): {e}")
         return None
 
-    def load_annotation_model(self, model: dict):
-        """Reconstruct editable items from an embedded model after opening a PDF."""
-        if not model:
-            return
-        for page_str, items_json in model.get("pages", {}).items():
-            try:
-                page_num = int(page_str)
-            except (ValueError, TypeError):
-                continue
-            for j in items_json:
-                item = self._item_from_dict(j, page_num)
+    def load_annotation_model(self, model: dict) -> bool:
+        """Reconstruct all editable items before replacing the PDF appearances."""
+        restored = []
+        for page_str, items_json in model["pages"].items():
+            page_num = int(page_str)
+            for data in items_json:
+                item = self._item_from_dict(data, page_num)
                 if item is None:
-                    continue
-                self._scene.addItem(item)
-                self._page_annotations.setdefault(page_num, []).append(item)
-                item.setVisible(page_num == self._current_page)
+                    return False
+                restored.append(item)
+        for item in restored:
+            self._attach_item(item)
+        return True
 
     # ------------------------------------------------------------------
     # Carrying markup to another document (phase 5 of docs/tabs-plan.md)
@@ -2034,7 +2064,7 @@ class PDFCanvas(QGraphicsView):
         """
         out = []
         for row in rows:
-            items = self._page_annotations.get(row, [])
+            items = self._ordered_annotations(row)
             out.append([j for j in (self._item_to_json(it) for it in items)
                         if j is not None])
         return out
