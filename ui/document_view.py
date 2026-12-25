@@ -224,6 +224,7 @@ class DocumentView(QWidget):
     fit_mode_broken = Signal()
     zoom_changed = Signal()
     navigation_changed = Signal()
+    highlight_availability_changed = Signal()
 
     #: A freshly opened document should start in the remembered view mode.
     #: Applying it means checking a status-bar button, which is the window's,
@@ -394,6 +395,7 @@ class DocumentView(QWidget):
         self._toolbar.label_requested.connect(self._canvas.edit_selected_label)
         self._toolbar.preset_requested.connect(self._canvas.apply_style_preset)
         self._canvas.selection_changed.connect(self._toolbar.show_selection)
+        self._canvas.text_selection_changed.connect(lambda _count: self.highlight_availability_changed.emit())
         editor_layout.addWidget(self._toolbar)
 
         self._tabs.addTab(editor_widget, "Editor")
@@ -609,8 +611,14 @@ class DocumentView(QWidget):
         self._canvas.set_fit_mode(mode)
 
     def trigger_tool(self, tool: str):
-        """The v/h/r/l/t shortcuts, which are held at window level."""
+        """Apply a tool shortcut owned by the window."""
         self._toolbar.trigger_tool(tool)
+
+    def can_highlight_text(self) -> bool:
+        return self._tabs.currentIndex() == 0 and self._canvas.has_text_selection()
+
+    def highlight_selected_text(self) -> bool:
+        return self.can_highlight_text() and self._canvas.highlight_text_selection()
 
     def bring_to_front(self):
         self._canvas.bring_to_front()
@@ -1949,6 +1957,7 @@ class DocumentView(QWidget):
     # ------------------------------------------------------------------
 
     def _on_tab_changed(self, index: int):
+        self.highlight_availability_changed.emit()
         if index == 1:  # Organizer tab: (re)load a fresh, current snapshot of the pages
             self._refresh_organizer()
 

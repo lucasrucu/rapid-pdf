@@ -431,12 +431,8 @@ def _strip_signature_values(doc) -> int:
 def _highlight_quad(visible_rect, derot) -> "fitz.Quad":
     """The quad to hand add_highlight_annot for a freehand highlight box.
 
-    ONE QUAD FROM THE RECT, AND THAT IS DELIBERATE. A PDF highlight normally
-    carries one quad per line of selected text, because that is where it comes
-    from in a reader. Rapid PDF's highlight is not a text selection at all: the
-    user drags a box over a drawing, which may have no text under it whatsoever.
-    A single quad covering that box is the honest translation, and it is what
-    every reader then paints.
+    A text highlight can carry multiple quads. A legacy freehand highlight
+    uses one quad covering the box the user drew, regardless of its contents.
 
     THE CORNERS ARE MAPPED INDIVIDUALLY, not taken from the derotated bounding
     box, and on a rotated page the difference is visible. MuPDF gives a
@@ -2099,12 +2095,16 @@ class PDFDocument:
                 if not isinstance(item, dict):
                     return False
                 kind = item.get("type")
-                if kind == "line":
+                if kind in ("line", "arrow"):
                     if not vector(item.get("p1"), 2) or not vector(item.get("p2"), 2):
                         return False
                 elif kind in ("rect", "highlight", "text"):
                     if not vector(item.get("rect"), 4):
                         return False
+                    if kind == "highlight" and "quads" in item:
+                        quads = item["quads"]
+                        if not isinstance(quads, list) or not quads or not all(vector(q, 8) for q in quads):
+                            return False
                 else:
                     return False
                 for key in ("color", "font_color", "stroke_color", "fill_color"):
@@ -2266,8 +2266,12 @@ class PDFDocument:
                     # add_highlight_annot writes subtype /Highlight, which
                     # readers composite with a multiply blend, so whatever is
                     # underneath shows through the way a marker pen behaves.
-                    annot = page.add_highlight_annot(
-                        _highlight_quad(visible_rect, derot))
+                    quads = ann.get("quads")
+                    if quads:
+                        quads = [q * derot for q in quads] if derot is not None else quads
+                    else:
+                        quads = [_highlight_quad(visible_rect, derot)]
+                    annot = page.add_highlight_annot(quads)
                     # /C on a text-markup annotation is the marker colour and it
                     # goes in the STROKE slot. Passing fill= here is silently
                     # ignored, which is worth saying out loud because the rect
@@ -2312,7 +2316,7 @@ class PDFDocument:
                                 ann.get("font_color", (0.0, 0.0, 0.0)), center=True,
                             )
 
-                elif ann_type == "line":
+                elif ann_type in ("line", "arrow"):
                     p1 = ann.get("p1")
                     p2 = ann.get("p2")
                     if p1 and p2:
@@ -2320,6 +2324,8 @@ class PDFDocument:
                             p1 = fitz.Point(p1) * derot
                             p2 = fitz.Point(p2) * derot
                         annot = page.add_line_annot(p1, p2)
+                        if ann_type == "arrow":
+                            annot.set_line_ends(fitz.PDF_ANNOT_LE_NONE, fitz.PDF_ANNOT_LE_OPEN_ARROW)
                         stroke = ann.get("color") or (0.0, 0.0, 0.0)
                         annot.set_colors(stroke=stroke)
                         annot.set_opacity(opacity)

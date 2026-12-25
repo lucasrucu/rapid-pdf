@@ -19,19 +19,22 @@ COLOR_NAMES = {code: name for name, code in COLORS}
 TOOL_ICONS = {
     "select": "mdi6.cursor-default-outline", "pan": "mdi6.hand-back-right-outline",
     "rect": "mdi6.rectangle-outline", "line": "mdi6.vector-line",
-    "text": "mdi6.format-text",
+    "arrow": "mdi6.arrow-top-right", "text": "mdi6.format-text",
 }
 STYLE_FIELDS = {
     "rect": {"fill", "stroke", "weight", "opacity", "font", "label"},
     "line": {"stroke", "weight", "opacity"},
+    "arrow": {"stroke", "weight", "opacity"},
     "text": {"font", "label"},
     "highlight": {"stroke", "opacity", "font", "label"},
+    "text_highlight": {"stroke", "opacity"},
 }
 TOOL_HINTS = {
-    "select": "Drag to select. Double-click an annotation to edit its label.",
+    "select": "Drag over text, then press Ctrl+Shift+H to highlight.",
     "pan": "Drag to pan. Hold Space to pan from any tool.",
     "rect": "Drag to draw. Hold Shift for a square.",
     "line": "Drag to draw. Hold Shift for a horizontal or vertical line.",
+    "arrow": "Drag from tail to tip. Hold Shift to align the arrow.",
     "text": "Click the page to place a text box.",
 }
 
@@ -378,7 +381,8 @@ class ToolBar(QWidget):
         title = dict((tool, name) for tool, name, _ in TOOL_SHORTCUTS)
         if count == 1:
             kind = next(iter(types))
-            self._scope_label.setText(f"Selected {title.get(kind, kind).lower()}")
+            name = title.get(kind, "highlight" if kind == "text_highlight" else kind)
+            self._scope_label.setText(f"Selected {name.lower()}")
         elif count > 1:
             self._scope_label.setText(f"{count} annotations selected")
         else:

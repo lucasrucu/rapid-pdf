@@ -9,15 +9,16 @@ from PySide6.QtWidgets import (
 
 TOOL_SHORTCUTS = (
     ("select", "Select", "V"), ("pan", "Pan", "H"), ("rect", "Rectangle", "R"),
-    ("line", "Line", "L"), ("text", "Text", "T"),
+    ("line", "Line", "L"), ("arrow", "Arrow", "A"), ("text", "Text", "T"),
 )
 
 SHORTCUT_GROUPS = (
     ("Markup", (
         *((key, f"{name} tool") for _, name, key in TOOL_SHORTCUTS),
+        ("Ctrl+Shift+H", "Highlight selected page text"),
         ("Double-click", "Edit the annotation’s label or text"),
         ("Ctrl+drag", "Duplicate the selected annotation"),
-        ("Shift+drag", "Draw a square or a horizontal/vertical line"),
+        ("Shift+drag", "Constrain a rectangle to a square or a line or arrow to one axis"),
         ("Shift+drag", "Move a selection along one axis"),
         ("Shift+click", "Add or remove an annotation from selection"),
         ("Arrow keys / Shift+arrow", "Nudge annotations by one or ten pixels"),

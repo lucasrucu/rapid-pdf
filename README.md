@@ -22,7 +22,7 @@ Built in Python with PySide6 (Qt6) and PyMuPDF. Tabs in the title bar, several w
 - **Getting around**: pan with `H`, by holding `Space`, or with a middle-button drag, and four icon buttons in the status bar for fit page, fit width, fit height and 100%. Type a page number into the box at the right of the status bar and press Enter to land on it.
 - **Preferences** (`Ctrl+,`): startup, closing, theme, where file dialogs open, the page panel, the default fit and page sharpness, on one page, kept in `%LOCALAPPDATA%\Rapid PDF\settings.json`.
 - **Page manager**: open, combine, reorder, delete, and add pages, from the Editor's left thumbnail strip or the full Organizer grid. Shift/ctrl to select several, drag to move them, Delete to remove them, Ctrl+Z to take it back.
-- **Markup tools**: Rectangle, Line, and Text. Use the collapsible Properties panel to adjust fill, stroke, opacity, and labels. `F1` opens the searchable shortcut reference.
+- **Markup tools**: Rectangle, Line, Arrow, Text, and selectable text highlights. Use the collapsible Properties panel to adjust fill, stroke, opacity, and labels. `F1` opens the searchable shortcut reference.
 - **Object editing**: select, move, resize with 8-point handles, Ctrl+drag to duplicate, marquee group-select, copy/paste, and full undo/redo.
 - **Embedded-image lift**: grab an image baked into the page and move or resize it like any other object, with no white hole left behind.
 - **Text in shapes**: double-click any shape to add auto-fitting text.

@@ -797,6 +797,7 @@ class MainWindow(QMainWindow):
         ("fit_mode_broken", "_on_fit_mode_broken"),
         ("zoom_changed", "_update_zoom_display"),
         ("navigation_changed", "_update_navigation_controls"),
+        ("highlight_availability_changed", "_update_highlight_action"),
         ("default_fit_requested", "_apply_default_fit"),
     )
 
@@ -830,6 +831,7 @@ class MainWindow(QMainWindow):
         """A different document came to the front. Rebind everything it drives."""
         if previous is not None:
             self._disconnect_view(previous)
+        self._update_highlight_action()
         if current is None:
             self._update_navigation_controls()
             self._page_jump.set_total(0)
@@ -1082,6 +1084,9 @@ class MainWindow(QMainWindow):
         self._add_action(em, "Find…", self._open_search, QKeySequence.StandardKey.Find)
         em.addSeparator()
         self._add_action(em, "Copy", self.copy_selection, QKeySequence.StandardKey.Copy)
+        self._highlight_text_action = self._add_action(
+            em, "Highlight Selected Text", self.highlight_selected_text, "Ctrl+Shift+H")
+        self._highlight_text_action.setEnabled(False)
         self._add_action(em, "Paste", self.paste, QKeySequence.StandardKey.Paste)
         self._add_action(em, "Delete Selected", self._delete_key,
                          QKeySequence.StandardKey.Delete)
@@ -1685,6 +1690,15 @@ class MainWindow(QMainWindow):
             view._organizer.rotate_selected(delta)
         else:
             view._page_panel.rotate_selection(delta)
+
+    def _update_highlight_action(self):
+        view = self.view
+        self._highlight_text_action.setEnabled(view is not None and view.can_highlight_text())
+
+    def highlight_selected_text(self):
+        view = self.view
+        if view is not None:
+            view.highlight_selected_text()
 
     def _bring_to_front(self):
         self.view.bring_to_front()
