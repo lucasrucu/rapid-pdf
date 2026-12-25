@@ -53,6 +53,7 @@ widget, and the task finishes into the void and unregisters itself.
 """
 
 import threading
+import time
 import traceback
 
 from PySide6.QtCore import (
@@ -573,6 +574,9 @@ class _SearchWorker(QObject):
                     continue
                 if found and not hits:
                     self.first_matches.emit(generation, term, found)
+                    # Let Qt deliver the queued preview before the next long
+                    # series of native page searches takes the Python lock.
+                    time.sleep(0.001)
                 hits.extend(found)
             if not self._state.is_current(generation):
                 return

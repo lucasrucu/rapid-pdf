@@ -1411,7 +1411,7 @@ class DocumentView(QWidget):
                 and not self._doc.is_encrypted()):
             searcher.set_source("path", path, token)
         else:
-            searcher.set_source("bytes", self._doc.doc.tobytes(), token)
+            searcher.set_source("bytes", self._doc.worker_snapshot_bytes(), token)
         self._search_source_sent = token
 
     def _invalidate_search_source(self):
