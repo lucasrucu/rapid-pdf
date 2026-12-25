@@ -1,8 +1,9 @@
 # Deploying the landing
 
-The landing is a standalone Next.js 14 app in this `landing/` subfolder. The
-Download buttons point at the GitHub Releases `latest` assets, so they never go
-stale.
+The landing is a standalone Next.js app in this `landing/` subfolder. The
+download buttons point to assets on the exact GitHub release tag shown on the
+page. Coordinate a version change in `lib/site.ts` with publishing both assets
+and verify both downloads on the production domain.
 
 ## Live
 

@@ -19,15 +19,14 @@ export function Screens() {
             <div className="relative rounded-2xl bg-gradient-to-b from-accent/40 to-card/0 p-3 sm:p-4">
               <AppWindow
                 src="/shots/editor-selected.png"
-                alt="Editor with the toolbar, color picker, and a page selected in the thumbnail strip"
-                title="Rapid PDF · Editor"
+                alt="Rapid PDF editor with a highlighted review note, a selected arrow, and its style controls"
               />
             </div>
             <figcaption className="mt-4">
               <h3 className="text-base font-semibold tracking-tight text-foreground">Editor</h3>
               <p className="mt-1 text-sm text-muted-foreground">
-                Toolbar on the right, thumbnail strip on the left, the page in the middle. Pick a
-                tool and draw.
+                Keep bookmarks beside the drawing while you add callouts. Adjust each selected
+                annotation in Properties.
               </p>
             </figcaption>
           </figure>

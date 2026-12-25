@@ -1,10 +1,11 @@
-"""The version has to say the same thing in all three places it is written.
+"""The desktop app, installer, and website advertise the same release.
 
 `core/version.APP_VERSION` is the one the app reads at runtime and the one the
 updater compares against GitHub. `rapid-pdf.iss` is what the installer stamps
 into Add/Remove Programs, and `packaging/version_info.txt` is what Explorer
 shows under Properties. Inno cannot import Python and PyInstaller's version
 resource is a literal, so all three are typed by hand on a release.
+The landing page uses its copy to select a matching GitHub release tag.
 
 Drift between them is silent and it matters: a build that thinks it is 1.3.0
 while the release is tagged v1.4.0 would offer itself an update it already
@@ -46,3 +47,10 @@ def test_pyinstaller_version_resource_agrees():
     assert f"prodvers={expected_tuple}" in text
     assert f"StringStruct('FileVersion', '{expected_string}')" in text
     assert f"StringStruct('ProductVersion', '{expected_string}')" in text
+
+
+def test_landing_release_version_agrees():
+    text = (ROOT / "landing" / "lib" / "site.ts").read_text(encoding="utf-8")
+    match = re.search(r'export const VERSION\s*=\s*"([^"]+)"', text)
+    assert match, "landing/lib/site.ts no longer declares VERSION"
+    assert match.group(1) == APP_VERSION

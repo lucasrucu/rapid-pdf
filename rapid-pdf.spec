@@ -126,6 +126,8 @@ coll = COLLECT(
 # is unchanged: the portable zip still has to be complete on its own.
 # ---------------------------------------------------------------------------
 import shutil
+import sys
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 _document_icon = Path(SPECPATH) / "assets" / "pdf-document.ico"
@@ -138,3 +140,39 @@ if not _document_icon.is_file():
         "Regenerate it with: python tools/make_document_icon.py"
     )
 shutil.copy2(_document_icon, _onedir_root / "pdf-document.ico")
+
+# The installer and portable ZIP both ship this directory. Keep the source
+# offer and license texts accessible next to the executable on both paths.
+for filename in ("LICENSE", "NOTICE"):
+    shutil.copy2(Path(SPECPATH) / filename, _onedir_root / filename)
+
+_licenses = _onedir_root / "licenses"
+shutil.copytree(Path(SPECPATH) / "packaging" / "licenses", _licenses, dirs_exist_ok=True)
+_python_license = Path(sys.base_prefix) / "LICENSE.txt"
+if _python_license.is_file():
+    shutil.copy2(_python_license, _licenses / "CPython.txt")
+
+for package in ("PyMuPDF", "PySide6", "PySide6-Essentials", "PySide6-Addons",
+                "shiboken6", "QtAwesome", "QtPy", "pywinstyles", "PyInstaller",
+                "numpy", "Pillow"):
+    try:
+        metadata = distribution(package)
+    except PackageNotFoundError:
+        continue
+    for entry in metadata.files or ():
+        if not entry.parts[0].endswith(".dist-info"):
+            continue
+        relative = Path(*entry.parts[1:])
+        if not relative.parts or not relative.parts[0].lower().startswith(
+            ("license", "copying", "notice")
+        ):
+            continue
+        # The Qt wheel includes the alternative commercial terms. NOTICE
+        # points to the Qt source and the open-source terms used by this build.
+        if relative.name == "LicenseRef-Qt-Commercial.txt":
+            continue
+        source = metadata.locate_file(entry)
+        if source.is_file():
+            target = _licenses / package / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)

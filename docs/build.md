@@ -82,13 +82,11 @@ Keep FOUR files in sync:
 2. `filevers`/`prodvers` + the `FileVersion`/`ProductVersion` strings in
    `packaging/version_info.txt`.
 3. `#define AppVersion` in `rapid-pdf.iss`.
-4. `export const VERSION` in `landing/lib/site.ts`. The landing page builds
-   both download filenames out of it, so a stale one gives the site two
-   buttons that 404. This one is outside `tests/test_version.py`, which reads
-   the three build inputs only, so nothing catches it but this list.
+4. `export const VERSION` in `landing/lib/site.ts`. It sets the displayed
+   version, release tag, and filenames. Publish both assets for that tag when
+   deploying the site update.
 
-`tests/test_version.py` fails if the first three drift, so run the suite
-before tagging.
+Run `tests/test_version.py` before tagging to check version consistency.
 The `AppId` GUID in the .iss must stay FIXED across versions (it's how Windows
 tracks upgrades/uninstall).
 

@@ -13,11 +13,11 @@ type Mode = "light" | "dark";
 const SHOT: Record<Mode, { src: string; alt: string }> = {
   light: {
     src: "/shots/editor-light.png",
-    alt: "Rapid PDF editor in light theme, marking up a sample document",
+    alt: "Rapid PDF 2.1 in light mode with a pump station drawing and its bookmarks",
   },
   dark: {
     src: "/shots/editor-dark.png",
-    alt: "Rapid PDF editor in dark theme, marking up a sample document",
+    alt: "Rapid PDF 2.1 in dark mode with a pump station drawing and its bookmarks",
   },
 };
 
@@ -131,7 +131,6 @@ export function Hero() {
               key={shot.src}
               src={shot.src}
               alt={shot.alt}
-              title="Rapid PDF · Editor"
               priority
               className="animate-in fade-in duration-300"
             />

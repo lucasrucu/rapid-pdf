@@ -1,6 +1,6 @@
 # Rapid PDF
 
-A fast, focused desktop PDF editor for page management and visual markup. OCR when you ask for it, never on open. No wait.
+A Windows desktop PDF editor for drawing review, page management, and markup. [Download Rapid PDF](https://rapidpdf.qori.land/).
 
 Free software under the [GNU AGPL-3.0](LICENSE). Source: [github.com/lucasrucu/rapid-pdf](https://github.com/lucasrucu/rapid-pdf).
 
@@ -19,7 +19,7 @@ Built in Python with PySide6 (Qt6) and PyMuPDF. Tabs in the title bar, several w
 - **Page sharpness that follows the page**: Automatic adjusts raster resolution for each page. Small pages stay sharp, and an A1 drawing in the same file keeps the lower raster cost of a large sheet. Choose Automatic, Standard, Sharp, or Sharpest under View in Preferences. The choice applies to files opened afterwards.
 - **Find and on-demand OCR**: `Ctrl+F` shows matches as the document is searched. Choose **OCR…** in Find or **File → Enhance for Search (OCR)…** to add searchable text to the current page, a selection, or the whole PDF. The original page graphics, links, and annotations stay in place. Save to retain the new text layer.
 - **Opens how you expect**: drop a PDF on a window and it opens as a tab there, `Ctrl+O` opens several at once, and selecting a few in Explorer and picking Combine with Rapid PDF merges them.
-- **Getting around**: pan with `H`, by holding `Space`, or with a middle-button drag, and four icon buttons in the status bar for fit page, fit width, fit height and 100%. Type a page number into the box at the right of the status bar and press Enter to land on it.
+- **Drawing review**: deep zoom sharpens the visible area after motion settles. Jump by bookmark, page label, or internal PDF link. Back and Forward restore the page, zoom, and scroll position.
 - **Preferences** (`Ctrl+,`): startup, closing, theme, where file dialogs open, the page panel, the default fit and page sharpness, on one page, kept in `%LOCALAPPDATA%\Rapid PDF\settings.json`.
 - **Page manager**: open, combine, reorder, delete, and add pages, from the Editor's left thumbnail strip or the full Organizer grid. Shift/ctrl to select several, drag to move them, Delete to remove them, Ctrl+Z to take it back.
 - **Markup tools**: Rectangle, Line, Arrow, Text, and selectable text highlights. Use the collapsible Properties panel to adjust fill, stroke, opacity, and labels. `F1` opens the searchable shortcut reference.

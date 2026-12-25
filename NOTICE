@@ -12,7 +12,8 @@ Source code: https://github.com/lucasrucu/rapid-pdf
 If you received RapidPDF as a binary (the installer or the portable zip), the
 complete corresponding source for that version is the tagged commit of the same
 version number in the repository above, under the same licence. Every release
-on the Releases page has a matching tag.
+on the Releases page has a matching tag. Bundled license texts are in the
+licenses directory beside the executable.
 
 
 ================================================================================
@@ -89,6 +90,10 @@ Licence: LGPL-3.0-only, or GPL-2.0-only, or GPL-3.0-only, or a Qt commercial
 licence. RapidPDF relies on the LGPL-3.0 option.
 https://doc.qt.io/qtforpython/
 
+Qt 6.11.1 source: https://download.qt.io/archive/qt/6.11/6.11.1/submodules/
+PySide6 and Shiboken source: https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.11.1
+See licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt for the full license texts.
+
 Verified from the installed distribution metadata of PySide6, PySide6-Essentials,
 PySide6-Addons and shiboken6, all 6.11.1, each of which states
 "LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only". Each also records a
@@ -122,6 +127,20 @@ https://github.com/spyder-ide/qtawesome
 
 Verified from the installed distribution metadata and from the MIT text in
 qtawesome-1.4.2.dist-info/licenses/LICENSE.txt.
+
+QtPy 2.4.3 provides QtAwesome's Qt compatibility layer. It is distributed
+under the MIT license, included in licenses/QtPy/.
+https://github.com/spyder-ide/qtpy
+
+
+--------------------------------------------------------------------------------
+NumPy 2.5.0 and Pillow 12.2.0
+--------------------------------------------------------------------------------
+NumPy is distributed under the BSD 3-Clause license and Pillow under the
+MIT-CMU license. The wheel license files include additional notices for
+components they bundle. See licenses/numpy/ and licenses/Pillow/.
+https://numpy.org/
+https://python-pillow.org/
 
 
 --------------------------------------------------------------------------------
