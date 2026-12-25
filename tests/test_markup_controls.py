@@ -158,7 +158,9 @@ def test_shortcuts_reference_and_current_zoom(window, qt_app):
 
     QTest.keyClick(view._search_bar._edit, Qt.Key.Key_F1)
     dialog = window._shortcut_dialog
-    dialog._search.setText("middle-button")
+    QTest.keyClicks(dialog._search, "middle-button")
+    assert dialog._search.text() == "middle-button"
+    assert view._canvas._tool == "select"
     qt_app.processEvents()
     groups = [dialog._tree.topLevelItem(index) for index in range(dialog._tree.topLevelItemCount())]
     assert [group.text(0) for group in groups if not group.isHidden()] == ["Pages and view"]
@@ -178,3 +180,24 @@ def test_narrow_sidebar_keeps_custom_swatch_and_numeric_controls_in_view(window,
     toolbar._properties_toggle.click()
     assert area.isHidden()
     assert toolbar.width() < 200
+
+
+def test_markup_numeric_editors_do_not_trigger_tool_shortcuts(window, qt_app):
+    canvas, toolbar = window.view._canvas, window.view._toolbar
+    toolbar.trigger_tool("rect")
+    item = _rect(canvas)
+    qt_app.processEvents()
+    for field, text, expected in (
+        (toolbar._weight, "3.5", 3.5),
+        (toolbar._size, "18", 18),
+    ):
+        entry = field.lineEdit()
+        entry.setFocus()
+        QTest.keyClick(entry, Qt.Key.Key_H)
+        assert canvas._tool == "rect"
+        entry.selectAll()
+        QTest.keyClicks(entry, text)
+        QTest.keyClick(entry, Qt.Key.Key_Return)
+        assert field.value() == expected
+    assert item._line_width == 3.5
+    assert item._font_size == 18

@@ -1071,14 +1071,13 @@ class MainWindow(QMainWindow):
 
         hm = mb.addMenu("Help")
         self._shortcut_dialog = None
-        self._add_action(hm, "Keyboard Shortcuts…", self.show_shortcuts, "F1")
-        hm.addSeparator()
         # Keep the version beside the update command.
         self._version_action = QAction(f"Rapid PDF v{APP_VERSION}", self)
         self._version_action.setEnabled(False)
         hm.addAction(self._version_action)
         self._add_action(hm, "Check for Updates…", self.check_for_updates)
         hm.addSeparator()
+        self._add_action(hm, "Keyboard Shortcuts…", self.show_shortcuts, "F1")
         self._add_action(hm, "About Rapid PDF", self._about)
 
     def show_shortcuts(self):
