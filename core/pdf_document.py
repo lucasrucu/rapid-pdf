@@ -1262,10 +1262,15 @@ class PDFDocument:
                     # Keep the completed rewrite even when both destinations
                     # are locked. Reopen that copy so page edits remain live.
                     recovery = target + ".bak"
-                    try:
-                        os.replace(tmp_path, recovery)
-                    except OSError:
+                    # A previous failed save may have left another recoverable
+                    # revision here. Give this rewrite its own path in that case.
+                    if os.path.lexists(recovery):
                         recovery = tmp_path
+                    else:
+                        try:
+                            os.replace(tmp_path, recovery)
+                        except OSError:
+                            recovery = tmp_path
                     tmp_path = None  # the completed PDF is now a recovery file
                     self.path = recovery
                     try:

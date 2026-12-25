@@ -1,5 +1,7 @@
 ﻿# Keyboard & mouse shortcuts
 
+Press `F1` or choose **Help → Keyboard Shortcuts** to search these commands inside the app.
+
 ## Tools
 
 | Key | Action |

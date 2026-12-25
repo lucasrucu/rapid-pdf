@@ -87,6 +87,24 @@ def test_a_failed_swap_still_salvages_the_work(pdf_path, swap_always_fails):
     doc.close()
 
 
+def test_a_failed_swap_preserves_an_earlier_recovery_file(pdf_path, swap_always_fails):
+    from pathlib import Path
+
+    previous = Path(pdf_path + ".bak")
+    previous.write_bytes(Path(pdf_path).read_bytes())
+    doc = PDFDocument()
+    assert doc.open(pdf_path)
+    doc.delete_page(0)
+    assert not doc.save()
+    assert doc.last_save_recovered
+    assert doc.path != str(previous)
+    with fitz.open(previous) as backup:
+        assert len(backup) == 2
+    with fitz.open(doc.path) as current:
+        assert len(current) == 1
+    doc.close()
+
+
 def test_a_failed_swap_says_why_instead_of_failing_silently(
         pdf_path, swap_always_fails):
     doc = PDFDocument()
