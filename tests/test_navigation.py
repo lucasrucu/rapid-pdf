@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from core.settings import Settings, set_settings
 from ui.canvas import RectAnnotationItem
 from ui.main_window import MainWindow
 
@@ -43,16 +44,21 @@ def window(qt_app, tmp_path):
             {"startpage": 2, "style": "D", "firstpagenum": 2},
         ])
         doc.save(source_path)
+    previous = set_settings(Settings(tmp_path / "settings.json", debounce_ms=0,
+                                     migrate_legacy=False))
     win = MainWindow()
     win.resize(970, 630)
     win.show()
     win.open_paths([str(source_path)])
     qt_app.processEvents()
-    yield win
-    win.view.mark_clean()
-    win._force_quit = True
-    win.close()
-    win.deleteLater()
+    try:
+        yield win
+    finally:
+        win.view.mark_clean()
+        win._force_quit = True
+        win.close()
+        win.deleteLater()
+        set_settings(previous)
 
 
 def _zoom_and_scroll(view, qt_app):
