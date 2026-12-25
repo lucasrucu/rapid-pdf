@@ -11,7 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 from core.settings import Settings, set_settings
-from ui.canvas import LineAnnotationItem, RectAnnotationItem, TextAnnotationItem
+from ui.canvas import ArrowAnnotationItem, LineAnnotationItem, RectAnnotationItem, TextAnnotationItem
 from ui.main_window import MainWindow
 
 
@@ -220,9 +220,7 @@ def test_line_family_applies_to_both_lines_and_arrows(window):
     view, canvas = win.view, win.view._canvas
     store.markup.presets = [_preset("line", LINE_STYLE)]
     line = LineAnnotationItem(QLineF(25, 50, 120, 70), QColor("red"), 0.5, 0)
-    arrow = LineAnnotationItem(QLineF(155, 70, 290, 90), QColor("red"), 0.5, 0)
-    # The Arrow tool supplies a LineAnnotationItem subclass with this same type ID.
-    arrow.ann_type = "arrow"
+    arrow = ArrowAnnotationItem(QLineF(155, 70, 290, 90), QColor("red"), 0.5, 0)
     for item in (line, arrow):
         canvas._attach_item(item)
         item.setSelected(True)

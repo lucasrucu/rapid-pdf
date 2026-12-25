@@ -1464,7 +1464,7 @@ class DocumentView(QWidget):
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText(status)
         dialog.setIcon(QMessageBox.Icon.Warning)
-        report = [f"Page {page + 1} — {error}" if page >= 0 else error
+        report = [f"Page {page + 1}. {error}" if page >= 0 else error
                   for page, error in result.errors]
         dialog.setInformativeText(report[0])
         if len(report) > 1:

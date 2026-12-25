@@ -37,8 +37,9 @@ Built in Python with PySide6 (Qt6) and PyMuPDF. Tabs in the title bar, several w
    the zoom or pan gesture settles.
 2. Open **View → Bookmarks** for the PDF outline. Use `Ctrl+G` to enter a page
    number or a PDF page label. Use `Alt+Left` and `Alt+Right` to retrace views.
-3. Select text to highlight it or draw an arrow to point to a detail. Use
-   **Style presets** in Properties to reuse a named style.
+3. Select text and press `Ctrl+Shift+H` to highlight it. Press `A` to draw an
+   arrow that points to a detail. Use **Style presets** in Properties to reuse
+   a named style.
 4. Use **OCR…** in Find to choose the page scope and English, Spanish, or both.
    Save after OCR to keep the searchable text layer.
 
