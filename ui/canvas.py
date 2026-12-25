@@ -17,6 +17,7 @@ from PySide6.QtGui import (
 )
 
 from core.render_scale import RENDER_SCALE_LADDER
+from ui.navigation import Destination, ViewPosition
 from ui.theme import LIGHT
 from ui.scrolling import (
     TRACKPAD_NOTCH_PX, WHEEL_NOTCH, scroll_area_by_pixels, wheel_pixels,
@@ -867,6 +868,7 @@ class PDFCanvas(QGraphicsView):
     selection_changed = Signal(dict)
     page_changed = Signal(int)   # canvas-initiated page turn (continuous scroll)
     zoom_changed = Signal()
+    link_activated = Signal(int, object, float)
     fit_mode_broken = Signal()   # emitted when the user zooms manually while fit is active
     page_loaded = Signal(int)    # a page render just completed (search bar re-applies hits)
     text_selection_changed = Signal(int)   # characters of page text now selected (0 = none)
@@ -934,6 +936,9 @@ class PDFCanvas(QGraphicsView):
 
         # Marquee (rubber-band) selection state
         self._press_empty_pos: QPointF | None = None
+        self._page_links = None
+        self._pressed_link = None
+        self._scroll_placement_token = 0
         self._press_additive = False
         self._rubber_item: QGraphicsRectItem | None = None
         # An embedded image under the press becomes liftable only if the gesture
@@ -1185,6 +1190,9 @@ class PDFCanvas(QGraphicsView):
         clear on a page change and on a tool change: both go through here.
         """
         self._clear_opacity_preview()
+        self._page_links = None
+        self._pressed_link = None
+        self._scroll_placement_token += 1
         self.clear_text_selection()
         if self._rubber_item is not None and self._rubber_item.scene() is not None:
             self._scene.removeItem(self._rubber_item)
@@ -1755,6 +1763,34 @@ class PDFCanvas(QGraphicsView):
     def raster_scale(self) -> float:
         """Scene units per PDF point, stored as raster_scale in saved sessions."""
         return self._zoom
+
+    def navigation_position(self):
+        self._flush_pending_render()
+        viewport = self.viewport().rect()
+        center = self.mapToScene(viewport.center())
+        return ViewPosition(
+            self._current_page, self.view_scale(), self.horizontalScrollBar().value(),
+            self.verticalScrollBar().value(), self._fit_mode, (center.x(), center.y()),
+            (viewport.width(), viewport.height()),
+        )
+
+    def restore_navigation_position(self, position):
+        self._scroll_placement_token += 1
+        self._fit_mode = position.fit_mode
+        self.setTransform(QTransform.fromScale(position.zoom, position.zoom))
+        viewport = self.viewport().size()
+        if (viewport.width(), viewport.height()) == position.viewport:
+            self.horizontalScrollBar().setValue(position.horizontal)
+            self.verticalScrollBar().setValue(position.vertical)
+        else:
+            self.centerOn(*position.center)
+        self.zoom_changed.emit()
+
+    def center_pdf_destination(self, point):
+        self._scroll_placement_token += 1
+        if not isinstance(point, QPointF):
+            point = QPointF(*point)
+        self.centerOn(point.x() * self._zoom, point.y() * self._zoom)
 
     def set_view_scale(self, scale: float):
         """Put the view back at a remembered zoom.
@@ -2665,9 +2701,11 @@ class PDFCanvas(QGraphicsView):
         where = self._pending_scroll_to
         self._pending_scroll_to = None
         vbar = self.verticalScrollBar()
+        token = self._scroll_placement_token
 
         def place():
-            vbar.setValue(vbar.minimum() if where == "top" else vbar.maximum())
+            if token == self._scroll_placement_token:
+                vbar.setValue(vbar.minimum() if where == "top" else vbar.maximum())
 
         place()
         QTimer.singleShot(0, place)
@@ -2743,6 +2781,26 @@ class PDFCanvas(QGraphicsView):
         except Exception as e:
             print(f"Embedded-image scan error: {e}")
         return out
+
+    def _internal_link_at(self, scene_pos):
+        if self._pending_page is not None or not self._doc or not self._doc.doc:
+            return None
+        if self._page_links is None:
+            self._page_links = []
+            page_count = self._doc.page_count()
+            try:
+                links = self._doc.doc[self._current_page].get_links()
+            except (RuntimeError, ValueError):
+                links = ()
+            for link in links:
+                target = Destination.from_pdf(link, page_count)
+                bounds = link.get("from")
+                if target is None or not isinstance(bounds, fitz.Rect) or bounds.is_empty or bounds.is_infinite:
+                    continue
+                rect = QRectF(bounds.x0 * self._zoom, bounds.y0 * self._zoom,
+                              bounds.width * self._zoom, bounds.height * self._zoom)
+                self._page_links.append((rect, target))
+        return next((target for rect, target in self._page_links if rect.contains(scene_pos)), None)
 
     def _annotation_at(self, scene_pos: QPointF):
         for item in self._scene.items(scene_pos):
@@ -2960,6 +3018,7 @@ class PDFCanvas(QGraphicsView):
         scene_pos = self.mapToScene(event.pos())
 
         if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_link = None
             self._drag_moved = False
             self._drag_total = QPointF(0, 0)
             if self._tool == "select":
@@ -3016,6 +3075,10 @@ class PDFCanvas(QGraphicsView):
                     self._drag_anchor = scene_pos
                     self._drag_applied = QPointF(0, 0)
                 else:
+                    if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                        link = self._internal_link_at(scene_pos)
+                        if link is not None:
+                            self._pressed_link = (event.pos(), link)
                     # No annotation here, so a press ON A WORD selects text. Ctrl
                     # is excluded: it means duplicate, and a text selection has
                     # nothing to duplicate. See the section comment above
@@ -3095,6 +3158,11 @@ class PDFCanvas(QGraphicsView):
             return
 
         scene_pos = self.mapToScene(event.pos())
+
+        if self._pressed_link is not None:
+            start, _ = self._pressed_link
+            if (event.pos() - start).manhattanLength() >= QApplication.startDragDistance():
+                self._pressed_link = None
 
         # Any active gesture means the page is moving under the cursor → switch to
         # fast scaling until motion settles.
@@ -3252,6 +3320,8 @@ class PDFCanvas(QGraphicsView):
                 self.setCursor(self._handle_cursor(res_handle))
             elif self._annotation_at(scene_pos):
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
+            elif self._internal_link_at(scene_pos) is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
             elif self._word_index_at(scene_pos) is not None:
                 # An I-beam over a word, matching what a press there will do.
                 # This is the only advertisement text selection gets, since it
@@ -3283,6 +3353,23 @@ class PDFCanvas(QGraphicsView):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
+            pressed_link = self._pressed_link
+            self._pressed_link = None
+            if pressed_link is not None and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                start, target = pressed_link
+                close_to_press = (event.pos() - start).manhattanLength() < QApplication.startDragDistance()
+                if (close_to_press and self._rubber_item is None
+                        and self._internal_link_at(self.mapToScene(event.pos())) == target):
+                    self._text_selecting = False
+                    self._press_empty_pos = None
+                    self._lift_candidate = None
+                    self._autoscroll_timer.stop()
+                    self.clear_text_selection()
+                    self._restore_tool_cursor()
+                    self.link_activated.emit(target.page, target.point, target.zoom)
+                    event.accept()
+                    return
+
             if self._text_selecting:
                 # The selection itself stays up; only the drag ends. Nothing is
                 # pushed on the undo stack because nothing about the document

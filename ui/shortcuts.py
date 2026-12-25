@@ -33,7 +33,9 @@ SHORTCUT_GROUPS = (
         ("Esc", "Close Find or clear the current text selection"),
     )),
     ("Pages and view", (
-        ("Ctrl+G", "Go to a page"),
+        ("Ctrl+G", "Go to a page number or label"),
+        ("Alt+Left / Alt+Right", "Return to the previous / next view"),
+        ("Ctrl+Shift+B", "Show or hide PDF bookmarks"),
         ("Ctrl+B", "Show or hide the page panel"),
         ("Ctrl+R / Ctrl+Shift+R", "Rotate right / left in a page panel"),
         ("Ctrl+scroll", "Zoom under the pointer"),

@@ -97,6 +97,7 @@ from core.pdf_document import PDFDocument
 from core.settings import dialog_start_dir, remember_dialog_dir
 from ui.canvas import PDFCanvas
 from ui.combine_dialog import CombineDialog
+from ui.navigation import BookmarkOutline, NavigationHistory
 from ui.organizer import PageOrganizer
 from ui.page_commands import (
     DeletePagesCommand, InsertPagesCommand, ReorderPagesCommand,
@@ -221,6 +222,7 @@ class DocumentView(QWidget):
     #: docstring), so the event has to cross the seam to reach it.
     fit_mode_broken = Signal()
     zoom_changed = Signal()
+    navigation_changed = Signal()
 
     #: A freshly opened document should start in the remembered view mode.
     #: Applying it means checking a status-bar button, which is the window's,
@@ -250,6 +252,13 @@ class DocumentView(QWidget):
         self._pending_path = None
         self._pending_view: dict = {}
         self._current_page = 0
+        self._navigation = NavigationHistory()
+        self._has_page_labels = None
+        self._last_page_label = None
+        self._outline = None
+        self._outline_stale = True
+        self._bookmarks_visible = False
+        self._page_panel_visible = True
         self._org_render = None  # throwaway clone backing the Organizer's markup thumbnails
         self._panel_render = None  # throwaway clone backing the left page panel's thumbnails
         self._dirty = False      # unsaved changes exist (annotations, page edits, merges)
@@ -329,7 +338,7 @@ class DocumentView(QWidget):
 
         # ---- Tab 0: Editor ----
         editor_widget = QWidget()
-        editor_layout = QHBoxLayout(editor_widget)
+        self._editor_layout = editor_layout = QHBoxLayout(editor_widget)
         editor_layout.setContentsMargins(0, 0, 0, 0)
         editor_layout.setSpacing(0)
 
@@ -345,6 +354,7 @@ class DocumentView(QWidget):
         self._canvas = PDFCanvas()
         self._canvas.annotation_changed.connect(self._on_annotation_changed)
         self._canvas.page_changed.connect(self._on_canvas_page_changed)
+        self._canvas.link_activated.connect(self.goto_destination)
         # The canvas's edits move THIS document's revision counter, which is
         # what the modified marker is read off now. No cleanChanged connection:
         # the stack is about to become the whole window's (see set_undo_stack),
@@ -585,7 +595,8 @@ class DocumentView(QWidget):
     def set_page_panel_visible(self, visible: bool):
         """Driven by the View menu's Show Page Panel action, which owns the
         setting. The panel itself is per document, so it lives here."""
-        self._page_panel.setVisible(visible)
+        self._page_panel_visible = visible
+        self._page_panel.setVisible(visible and not self._bookmarks_visible)
 
     def set_fit_mode(self, mode: str):
         """Apply a page-fit mode to this view's canvas.
@@ -605,14 +616,113 @@ class DocumentView(QWidget):
     def send_to_back(self):
         self._canvas.send_to_back()
 
-    def jump_to_page(self, page_num: int):
-        """A page number was typed into the status bar's page box.
+    def lookup_page_label(self, label):
+        if self.has_document():
+            try:
+                pages = self._doc.doc.get_page_numbers(label, only_one=True)
+                return pages[0] if pages else None
+            except (IndexError, RuntimeError, ValueError):
+                pass
+        return None
 
-        Moves the editor and, when it holds pages, the Organizer grid too, so
-        whichever tab is in front lands on the page that was asked for.
-        """
-        self._on_page_selected(page_num)
+    def current_page_label(self):
+        if not self.has_document():
+            return None
+        page = self._current_page
+        if self._last_page_label is not None and self._last_page_label[0] == page:
+            return self._last_page_label[1]
+        document = self._doc.doc
+        try:
+            if self._has_page_labels is None:
+                self._has_page_labels = bool(document.get_page_labels())
+            label = document[page].get_label() if self._has_page_labels else ""
+        except (IndexError, RuntimeError, ValueError):
+            label = ""
+        if label == str(page + 1):
+            label = ""
+        self._last_page_label = (page, label)
+        return label
+
+    def bookmarks_visible(self):
+        return self._bookmarks_visible
+
+    def set_bookmarks_visible(self, visible):
+        visible = visible and self.has_document()
+        if visible == self._bookmarks_visible:
+            return
+        self._bookmarks_visible = visible
+        if visible:
+            if self._outline is None:
+                self._outline = BookmarkOutline()
+                self._outline.activated.connect(self.goto_destination)
+                self._editor_layout.insertWidget(0, self._outline)
+            self._tabs.setCurrentIndex(0)
+            self._reload_bookmarks()
+        self._outline.setVisible(visible)
+        self._page_panel.setVisible(self._page_panel_visible and not visible)
+        self.navigation_changed.emit()
+
+    def _reload_bookmarks(self):
+        if self._bookmarks_visible and self._outline_stale and self.has_document():
+            self._outline.load(self._doc.doc)
+            self._outline_stale = False
+
+    def _reset_navigation(self):
+        self._navigation.clear()
+        self._has_page_labels = None
+        self._last_page_label = None
+        self._outline_stale = True
+        self._reload_bookmarks()
+        self.navigation_changed.emit()
+
+    def navigation_position(self):
+        return self._canvas.navigation_position()
+
+    def _record_navigation(self, previous):
+        if self._navigation.record(previous, self.navigation_position()):
+            self.navigation_changed.emit()
+
+    def can_navigate_back(self):
+        return bool(self._navigation.back)
+
+    def can_navigate_forward(self):
+        return bool(self._navigation.forward)
+
+    def navigate_back(self):
+        return self._travel_history(backward=True)
+
+    def navigate_forward(self):
+        return self._travel_history(backward=False)
+
+    def _travel_history(self, *, backward):
+        if not self.has_document():
+            return False
+        position = self._navigation.travel(self.navigation_position(), backward=backward)
+        if position is None:
+            return False
+        self._on_page_selected(position.page, immediate=True)
+        self._canvas.restore_navigation_position(position)
+        self._organizer.reveal_page(position.page)
+        self.navigation_changed.emit()
+        return True
+
+    def jump_to_page(self, page_num: int):
+        self.goto_destination(page_num)
+
+    def goto_destination(self, page_num, point=None, zoom=0):
+        """Navigate to a zero-based page and optional displayed PDF point."""
+        if not self.has_document() or not 0 <= page_num < self.page_count():
+            return False
+        previous = self.navigation_position()
+        self._on_page_selected(page_num, immediate=True)
+        if zoom > 0:
+            self._canvas.set_fit_mode(None)
+            self._canvas.set_view_scale(zoom / self._canvas.raster_scale())
+        if point is not None:
+            self._canvas.center_pdf_destination(point)
         self._organizer.reveal_page(page_num)
+        self._record_navigation(previous)
+        return True
 
     def mark_clean(self):
         """Stop the close path asking about unsaved changes again.
@@ -802,6 +912,7 @@ class DocumentView(QWidget):
         self._reset_revisions()       # freshly opened, in sync with disk
         self._canvas.set_document(self._doc)
         self._current_page = 0
+        self._reset_navigation()
         # Stale search hits reference the previous document's pages.
         self._search_hits = []
         self._search_index = -1
@@ -1007,6 +1118,7 @@ class DocumentView(QWidget):
         self._doc.adopt(merged)       # untitled: first save goes to Save As
         self._canvas.set_document(self._doc)
         self._current_page = 0
+        self._reset_navigation()
         self._search_hits = []
         self._search_index = -1
         self._search_term = None
@@ -1099,7 +1211,9 @@ class DocumentView(QWidget):
         self._close_panel_render()
         self._search_bar.hide()
         self._on_search_closed()
+        self.set_bookmarks_visible(False)
         self._doc.close()
+        self._reset_navigation()
         self._ocr_file_stamp = None
         self._reset_revisions()
         self._canvas.set_document(self._doc)
@@ -1555,17 +1669,16 @@ class DocumentView(QWidget):
 
     def _goto_current_hit(self, count_complete: bool = True):
         """Update the counter and bring the active hit into view."""
+        previous = self.navigation_position()
         n = len(self._search_hits)
         self._search_bar.set_count_text(f"{self._search_index + 1} of {n} matches"
                                         if count_complete else "Match found. Searching…")
         page, _ = self._search_hits[self._search_index]
         if page != self._current_page:
-            self._current_page = page
-            self._canvas.set_page(page, immediate=True)   # loads + emits page_loaded
-            self._page_panel.set_current_page(page)
-            self._update_status()
+            self._on_page_selected(page, immediate=True)
         else:
             self._apply_search_highlights()
+        self._record_navigation(previous)
 
     def _apply_search_highlights(self):
         """Paint every hit on the current page; emphasise the active one."""
@@ -1763,6 +1876,8 @@ class DocumentView(QWidget):
         self._sync_dirty()
         self._invalidate_search_source()
         self._current_page = self._canvas.current_page()
+        # Rotation, undo and redo can all change what a saved page/scroll refers to.
+        self._reset_navigation()
         select = self._pending_page_selection
         self._pending_page_selection = None
         self._refresh_panel_thumbnails(current_page=self._current_page, select=select)
@@ -1983,11 +2098,11 @@ class DocumentView(QWidget):
         # with these restored overlays baked in, so pages that aren't the current
         # one don't keep showing now-stripped squares, or miss restored ones.)
 
-    def _on_page_selected(self, page_num: int):
+    def _on_page_selected(self, page_num: int, *, immediate=False):
         if page_num == self._current_page and self._doc.doc:
             return
         self._current_page = page_num
-        self._canvas.set_page(page_num)
+        self._canvas.set_page(page_num, immediate=immediate)
         self._page_panel.set_current_page(page_num)
         self._update_status()
 
