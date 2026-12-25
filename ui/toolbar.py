@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QMenu, QScrollArea, QSizePolicy, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
+from ui.markup_presets import StylePresetsButton
 from ui.shortcuts import TOOL_SHORTCUTS
 from ui.theme import LIGHT, themed_icon
 
@@ -18,19 +19,22 @@ COLOR_NAMES = {code: name for name, code in COLORS}
 TOOL_ICONS = {
     "select": "mdi6.cursor-default-outline", "pan": "mdi6.hand-back-right-outline",
     "rect": "mdi6.rectangle-outline", "line": "mdi6.vector-line",
-    "text": "mdi6.format-text",
+    "arrow": "mdi6.arrow-top-right", "text": "mdi6.format-text",
 }
 STYLE_FIELDS = {
     "rect": {"fill", "stroke", "weight", "opacity", "font", "label"},
     "line": {"stroke", "weight", "opacity"},
+    "arrow": {"stroke", "weight", "opacity"},
     "text": {"font", "label"},
     "highlight": {"stroke", "opacity", "font", "label"},
+    "text_highlight": {"stroke", "opacity"},
 }
 TOOL_HINTS = {
-    "select": "Drag to select. Double-click an annotation to edit its label.",
+    "select": "Drag over text, then press Ctrl+Shift+H to highlight.",
     "pan": "Drag to pan. Hold Space to pan from any tool.",
     "rect": "Drag to draw. Hold Shift for a square.",
     "line": "Drag to draw. Hold Shift for a horizontal or vertical line.",
+    "arrow": "Drag from tail to tip. Hold Shift to align the arrow.",
     "text": "Click the page to place a text box.",
 }
 
@@ -144,6 +148,7 @@ class ToolBar(QWidget):
     font_size_changed = Signal(int)
     font_color_changed = Signal(QColor)
     label_requested = Signal()
+    preset_requested = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -209,6 +214,9 @@ class ToolBar(QWidget):
         self._scope_label.setObjectName("markupScope")
         self._scope_label.setWordWrap(True)
         fields.addWidget(self._scope_label)
+        self._presets = StylePresetsButton()
+        self._presets.apply_requested.connect(self.preset_requested)
+        fields.addWidget(self._presets)
 
         self._fill_btn = self._color_button(fields, "Fill", self.fill_color_changed, none="No fill")
         self._fill_btn.cleared.connect(self.fill_cleared)
@@ -373,7 +381,8 @@ class ToolBar(QWidget):
         title = dict((tool, name) for tool, name, _ in TOOL_SHORTCUTS)
         if count == 1:
             kind = next(iter(types))
-            self._scope_label.setText(f"Selected {title.get(kind, kind).lower()}")
+            name = title.get(kind, "highlight" if kind == "text_highlight" else kind)
+            self._scope_label.setText(f"Selected {name.lower()}")
         elif count > 1:
             self._scope_label.setText(f"{count} annotations selected")
         else:
@@ -409,6 +418,7 @@ class ToolBar(QWidget):
             percent = round(opacity * 100) if opacity is not None else -1
             self._opacity_spin.setValue(percent)
             self._opacity_slider.setValue(percent if percent >= 0 else 50)
+        self._presets.set_context(self._current_tool, summary)
 
     def trigger_tool(self, tool):
         if tool in self._tool_btns:

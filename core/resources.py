@@ -26,12 +26,9 @@ def app_icon_path() -> str | None:
 
 
 def bundled_tessdata_dir() -> str | None:
-    """Folder with the shipped Tesseract language data, or None.
+    """Find the bundled OCR models by the presence of the English file.
 
-    assets/tessdata/eng.traineddata ships with the app (PyInstaller bundles
-    the whole assets tree) so OCR works on machines without a Tesseract-OCR
-    install. Returns the folder only if the English data is really there, so
-    a broken bundle degrades to PyMuPDF's own system-Tesseract discovery
-    instead of a hard OCR failure."""
+    The OCR engine checks the model files requested for each scan.
+    """
     d = resource_path("assets", "tessdata")
     return d if os.path.exists(os.path.join(d, "eng.traineddata")) else None

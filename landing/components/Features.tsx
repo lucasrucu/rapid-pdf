@@ -1,5 +1,6 @@
 import {
   ArrowLeftRight,
+  BookOpen,
   Copy,
   Hand,
   Highlighter,
@@ -7,10 +8,10 @@ import {
   LayoutGrid,
   MousePointer2,
   PanelsTopLeft,
-  Settings,
   Image as ImageIcon,
   Save,
-  Zap,
+  ScanText,
+  ZoomIn,
 } from "lucide-react";
 
 import { Eyebrow } from "@/components/Eyebrow";
@@ -44,7 +45,7 @@ const FEATURES = [
   {
     icon: Highlighter,
     title: "Markup tools",
-    body: "Highlight, rectangle, and line annotations with an Office-style color picker, opacity presets, and line weights.",
+    body: "Draw arrows, rectangles, lines, and text, or highlight selected PDF text. Adjust fill, border, opacity, and labels in Properties, then save frequently used styles as presets.",
   },
   {
     icon: MousePointer2,
@@ -59,7 +60,7 @@ const FEATURES = [
   {
     icon: Save,
     title: "Faithful saves",
-    body: "Markup is written as PDF-spec annotation objects on the original page. Nothing is re-encoded, resized, or clipped.",
+    body: "Save arrows, highlights, and shapes as native PDF annotations. Preserve the original page artwork and review your markup in other PDF readers.",
   },
   {
     icon: History,
@@ -67,14 +68,19 @@ const FEATURES = [
     body: "Turn on session restore under Startup in Preferences and last run's windows and tabs come back, on the screen, page, and zoom you left them. Each one is read when you first look at it.",
   },
   {
-    icon: Settings,
-    title: "Preferences",
-    body: "Ctrl+, opens the lot on one page: theme, startup, where file dialogs open, what the X button does, and the fit a document opens at. Every control applies as you touch it.",
+    icon: BookOpen,
+    title: "Drawing navigation",
+    body: "Jump by bookmark, page label, or internal PDF link. Back and Forward restore the page, zoom, and scroll position you were reviewing.",
   },
   {
-    icon: Zap,
-    title: "Instant, always",
-    body: "Nothing scans on open, so even a large A1 engineering drawing loads and edits without the wait. Need searchable scans? Run Enhance for Search whenever you choose.",
+    icon: ZoomIn,
+    title: "Deep zoom",
+    body: "Inspect fine lines and small labels on large sheets. Rapid PDF sharpens the visible area when you pause, even in packs that mix page sizes.",
+  },
+  {
+    icon: ScanText,
+    title: "On-demand OCR",
+    body: "Make scanned pages searchable in English, Spanish, or both. Choose the pages you need and see which were processed, skipped, or failed. OCR runs on your PC.",
   },
 ];
 
@@ -85,12 +91,11 @@ export function Features() {
         <div className="max-w-2xl">
           <Eyebrow>What it does</Eyebrow>
           <h2 className="mt-6 text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
-            The two things that matter, done instantly.
+            Tools for reviewing and organizing PDFs.
           </h2>
           <p className="mt-4 text-lg text-muted-foreground">
-            Acrobat runs OCR and form-field detection every time it opens a file. Rapid PDF skips all
-            of it and does only what field work needs: reorganize pages and add markup, now across
-            as many documents as you have open.
+            Move between drawings and notes, make edits across documents, and run OCR when a scan
+            needs to be searchable.
           </p>
         </div>
 

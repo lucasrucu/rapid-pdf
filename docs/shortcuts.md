@@ -10,6 +10,7 @@ Press `F1` or choose **Help → Keyboard Shortcuts** to search these commands in
 | `H` | Pan tool (hand) |
 | `R` | Rectangle tool |
 | `L` | Line tool |
+| `A` | Arrow tool |
 | `T` | Text tool |
 
 Pan moves the view and nothing else: with it active, nothing on the page can be
@@ -22,6 +23,7 @@ selected, moved or edited.
 | `Delete` / `Backspace` | Delete selected annotation(s) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+C` / `Ctrl+V` | Copy / Paste selected annotation(s) |
+| `Ctrl+Shift+H` | Highlight selected page text |
 | `Ctrl+A` | Select all annotations on the page |
 | `Ctrl+]` / `Ctrl+[` | Bring to front / send to back |
 | `Ctrl+F` | Find text in the document |
@@ -34,6 +36,12 @@ the edit come back rather than finding out about it later. A tab moved to
 another window loses its history: two windows means two stacks, and there is no
 ordering of two stacks that undoes a cross-document move without leaving a
 duplicate page behind.
+
+## Text highlights and arrows
+
+With **Select** (`V`), drag across the words to highlight. Right-click the selection and choose **Highlight Selected Text**, or press `Ctrl+Shift+H`. Select the highlight to change its color or opacity. Run OCR first if the page has no selectable text.
+
+Choose **Arrow** (`A`) and drag from the tail to the tip. Hold `Shift` for a horizontal or vertical arrow. Drag either endpoint in **Select** to adjust its position. To add a separate label, choose **Text** (`T`) and click next to the arrow.
 
 ## Pages (left thumbnail strip, and the Organizer)
 

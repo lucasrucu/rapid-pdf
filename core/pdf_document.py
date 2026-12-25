@@ -9,21 +9,33 @@ from typing import NamedTuple
 
 from PySide6.QtGui import QPixmap, QImage
 
+from core.page_detail_worker import file_stamp
 from core.render_scale import AUTO, choose_render_scale
 from core.resources import bundled_tessdata_dir
 from core.settings import settings
 
 
-def _resolve_tessdata() -> str | None:
-    """Language data folder for the OCR engine embedded in PyMuPDF.
+class OcrLanguageDataError(RuntimeError):
+    """A requested Tesseract model is unavailable."""
 
-    Precedence: an explicit TESSDATA_PREFIX (the user knows best, e.g. for
-    extra languages) > the bundled assets/tessdata folder (ships with the
-    app, so OCR works on machines with no Tesseract install) > None, which
-    lets PyMuPDF hunt for an installed Tesseract-OCR like before."""
-    if os.environ.get("TESSDATA_PREFIX"):
-        return None   # pdfocr_tobytes reads the env var itself
-    return bundled_tessdata_dir()
+
+def _resolve_tessdata(language: str) -> str:
+    """Resolve and check every model so bilingual OCR cannot silently fall back."""
+    override = os.environ.get("TESSDATA_PREFIX")
+    try:
+        folder = fitz.get_tessdata(override or bundled_tessdata_dir())
+    except RuntimeError as error:
+        raise OcrLanguageDataError(
+            "OCR language data is unavailable. Reinstall RapidPDF to restore it."
+        ) from error
+    missing = [code for code in language.split("+")
+               if not os.path.isfile(os.path.join(folder, f"{code}.traineddata"))]
+    if missing:
+        names = ", ".join(f"{code}.traineddata" for code in missing)
+        repair = ("Replace the missing data or unset TESSDATA_PREFIX to use RapidPDF's bundled models."
+                  if override else "Reinstall RapidPDF to restore the bundled models.")
+        raise OcrLanguageDataError(f"Missing OCR language data ({names}). {repair}")
+    return folder
 
 
 RAPID_PDF_TAG = "rapid-pdf"
@@ -419,12 +431,8 @@ def _strip_signature_values(doc) -> int:
 def _highlight_quad(visible_rect, derot) -> "fitz.Quad":
     """The quad to hand add_highlight_annot for a freehand highlight box.
 
-    ONE QUAD FROM THE RECT, AND THAT IS DELIBERATE. A PDF highlight normally
-    carries one quad per line of selected text, because that is where it comes
-    from in a reader. Rapid PDF's highlight is not a text selection at all: the
-    user drags a box over a drawing, which may have no text under it whatsoever.
-    A single quad covering that box is the honest translation, and it is what
-    every reader then paints.
+    A text highlight can carry multiple quads. A legacy freehand highlight
+    uses one quad covering the box the user drew, regardless of its contents.
 
     THE CORNERS ARE MAPPED INDIVIDUALLY, not taken from the derotated bounding
     box, and on a rotated page the difference is visible. MuPDF gives a
@@ -479,6 +487,8 @@ def source_is_readable(source) -> bool:
 class PDFDocument:
     def __init__(self):
         self.doc: fitz.Document | None = None
+        self._render_revision = 0
+        self.detail_file_stamp = None
         self.path: str | None = None
         # Why the last save() returned False, in words fit to show a user, or
         # None. Set on every failure and cleared at the top of every save, so
@@ -580,13 +590,19 @@ class PDFDocument:
                 _remove_cached_render(*next(iter(_render_cache_lru)))
         return pix
 
+    @property
+    def render_revision(self) -> int:
+        return self._render_revision
+
     def invalidate_render_page(self, page_num: int):
         """Drop every cached zoom-level for one page (its content changed)."""
+        self._render_revision += 1
         for key in [k for k in self._render_cache if k[0] == page_num]:
             _remove_cached_render(self._render_cache_owner, key)
 
     def invalidate_render_cache(self):
         """Drop the whole cache (doc reopened/saved, pages reordered/deleted)."""
+        self._render_revision += 1
         for key in list(self._render_cache):
             _remove_cached_render(self._render_cache_owner, key)
 
@@ -601,6 +617,7 @@ class PDFDocument:
         self._render_scale = None    # different document, different geometry
         self.doc = fitz_doc
         self.path = None
+        self.detail_file_stamp = None
         self._structure_changed = False   # brand new document, nothing to compare to
         self._authenticated_as = 0        # a merged document carries no protection
 
@@ -683,6 +700,7 @@ class PDFDocument:
                 return False
             self.doc = candidate
             self.path = path
+            self.detail_file_stamp = file_stamp(path)
             return True
         except Exception as e:
             print(f"Open error: {e}")
@@ -772,6 +790,7 @@ class PDFDocument:
             return False
         self.doc = self._locked
         self.path = self._locked_path
+        self.detail_file_stamp = file_stamp(self.path)
         self._locked = None
         self._locked_path = None
         self._authenticated_as = code
@@ -835,6 +854,7 @@ class PDFDocument:
             self.doc.close()
         self.doc = None
         self.path = None
+        self.detail_file_stamp = None
         self._discard_locked()
         self.failed_unlock_attempts = 0
         self._authenticated_as = 0
@@ -914,6 +934,21 @@ class PDFDocument:
         if not self.doc or page_num >= len(self.doc):
             return QPixmap()
         return self._render_page_at_zoom(self.doc[page_num], zoom)
+
+    def detail_worker_source(self, page_num: int) -> tuple[dict, bytes]:
+        """Describe the pristine file or snapshot only the live page."""
+        stamp = self.detail_file_stamp
+        if (stamp and not self.doc.is_dirty and not self.is_encrypted()
+                and not self.doc.stream and os.path.abspath(self.doc.name) == stamp[0]
+                and file_stamp(self.path) == stamp):
+            return {"path": stamp[0], "stamp": stamp, "page": page_num}, b""
+        # A clean editor view may have removed RapidPDF's baked annotations.
+        # MuPDF marks that handle as dirty even without a user edit, so the
+        # worker needs the exact page appearance, not a reread of the file.
+        with fitz.open() as snapshot:
+            snapshot.insert_pdf(self.doc, from_page=page_num, to_page=page_num, links=False)
+            data = snapshot.tobytes()
+        return {"snapshot_size": len(data), "page": 0}, data
 
     def render_thumbnail(self, page_num: int, max_width: int = 110) -> QPixmap:
         if not self.doc or page_num >= len(self.doc):
@@ -1299,6 +1334,7 @@ class PDFDocument:
                               encryption=fitz.PDF_ENCRYPT_KEEP)
             # Adopt the target as the canonical path so later saves write in place.
             self.path = target
+            self.detail_file_stamp = file_stamp(target)
             # Whatever this document owed the other side of a page move is now
             # on disk, so the close prompt has nothing left to warn about.
             self.clear_transfer_ledger()
@@ -1363,11 +1399,12 @@ class PDFDocument:
         dpi = max(1, min(dpi, int(72 * (max_pixels / area) ** 0.5)))
         scale = dpi / 72
         matrix = page.derotation_matrix * fitz.Matrix(scale, scale)
+        tessdata = _resolve_tessdata(language)
         pix = page.get_pixmap(matrix=matrix, annots=False)
         pix.set_dpi(dpi, dpi)
         origin_x, origin_y = pix.x / scale, pix.y / scale
         ocr = pix.pdfocr_tobytes(compress=True, language=language,
-                                 tessdata=_resolve_tessdata())
+                                 tessdata=tessdata)
         del pix
         with fitz.open("pdf", ocr) as recognized:
             words = recognized[0].get_text("words")
@@ -2058,12 +2095,16 @@ class PDFDocument:
                 if not isinstance(item, dict):
                     return False
                 kind = item.get("type")
-                if kind == "line":
+                if kind in ("line", "arrow"):
                     if not vector(item.get("p1"), 2) or not vector(item.get("p2"), 2):
                         return False
                 elif kind in ("rect", "highlight", "text"):
                     if not vector(item.get("rect"), 4):
                         return False
+                    if kind == "highlight" and "quads" in item:
+                        quads = item["quads"]
+                        if not isinstance(quads, list) or not quads or not all(vector(q, 8) for q in quads):
+                            return False
                 else:
                     return False
                 for key in ("color", "font_color", "stroke_color", "fill_color"):
@@ -2225,8 +2266,12 @@ class PDFDocument:
                     # add_highlight_annot writes subtype /Highlight, which
                     # readers composite with a multiply blend, so whatever is
                     # underneath shows through the way a marker pen behaves.
-                    annot = page.add_highlight_annot(
-                        _highlight_quad(visible_rect, derot))
+                    quads = ann.get("quads")
+                    if quads:
+                        quads = [q * derot for q in quads] if derot is not None else quads
+                    else:
+                        quads = [_highlight_quad(visible_rect, derot)]
+                    annot = page.add_highlight_annot(quads)
                     # /C on a text-markup annotation is the marker colour and it
                     # goes in the STROKE slot. Passing fill= here is silently
                     # ignored, which is worth saying out loud because the rect
@@ -2271,7 +2316,7 @@ class PDFDocument:
                                 ann.get("font_color", (0.0, 0.0, 0.0)), center=True,
                             )
 
-                elif ann_type == "line":
+                elif ann_type in ("line", "arrow"):
                     p1 = ann.get("p1")
                     p2 = ann.get("p2")
                     if p1 and p2:
@@ -2279,6 +2324,8 @@ class PDFDocument:
                             p1 = fitz.Point(p1) * derot
                             p2 = fitz.Point(p2) * derot
                         annot = page.add_line_annot(p1, p2)
+                        if ann_type == "arrow":
+                            annot.set_line_ends(fitz.PDF_ANNOT_LE_NONE, fitz.PDF_ANNOT_LE_OPEN_ARROW)
                         stroke = ann.get("color") or (0.0, 0.0, 0.0)
                         annot.set_colors(stroke=stroke)
                         annot.set_opacity(opacity)

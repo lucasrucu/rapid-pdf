@@ -1,7 +1,6 @@
-import { Download, Package, ShieldCheck } from "lucide-react";
+import { Download, FileText, Package, ShieldCheck } from "lucide-react";
 
 import { Eyebrow } from "@/components/Eyebrow";
-import { GitHubIcon } from "@/components/BrandIcons";
 import { LINKS, SITE } from "@/lib/site";
 
 export function DownloadCta() {
@@ -38,22 +37,18 @@ export function DownloadCta() {
               Portable (.zip)
             </a>
             <a
-              href={LINKS.github}
-              target="_blank"
-              rel="noopener noreferrer"
+              href={LINKS.releaseNotes}
               className="inline-flex items-center justify-center gap-2 rounded-md border border-border bg-card px-5 py-3 text-sm font-medium text-foreground transition-colors hover:bg-accent"
             >
-              <GitHubIcon className="h-4 w-4" />
-              View on GitHub
+              <FileText className="h-4 w-4" aria-hidden="true" />
+              What’s new in {SITE.version}
             </a>
           </div>
 
           <p className="mt-6 flex items-start gap-2 text-sm text-muted-foreground">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
             <span>
-              The build is currently unsigned, so Windows SmartScreen may warn on first run. Click{" "}
-              <span className="font-medium text-foreground">More info → Run anyway</span>. Code
-              signing is on the roadmap.
+              The installer is unsigned. Windows SmartScreen may show a warning on first run.
             </span>
           </p>
         </div>

@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
-from core.ocr_worker import OCRWorker, _running_ocr, run_ocr_enhance
+from core.ocr_worker import OCRWorker, OcrResult, OcrScan, _running_ocr, run_ocr_enhance
 from core.pdf_document import PDFDocument
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -86,9 +86,7 @@ def test_running_the_worker_leaves_the_live_document_alone(qt_app, tmp_path):
     worker.finished.connect(seen.append)
     worker.run()
 
-    assert seen == [[]], (
-        "a fully searchable document needs no OCR, so nothing should come back"
-    )
+    assert seen == [OcrScan([], skipped=1, errors=[], cancelled=False)]
     assert live.doc is original, "the live document object was swapped underneath"
     assert live.text_layer_report() == before
     live.close()
@@ -118,7 +116,7 @@ def test_the_worker_returns_positions_without_editing_the_live_pdf(qt_app, tmp_p
     worker.finished.connect(seen.append)
     worker.run()
 
-    [(page_num, words)] = seen[0]
+    [(page_num, words)] = seen[0].words
     assert page_num == 0
     assert [word[-1] for word in words] == ["RASTER", "ONLY"]
     assert live.text_layer_report() == [0], (
@@ -443,11 +441,11 @@ def test_completed_ocr_disposes_input_and_qt_objects(qt_app, tmp_path):
     before = set(_running_ocr)
     done = []
     for _ in range(3):
-        thread, worker = run_ocr_enhance(parent, live, lambda *args: done.append(args))
+        thread, worker = run_ocr_enhance(parent, live, done.append)
         _wait_for_ocr(qt_app, lambda: set(_running_ocr) == before)
         assert worker._source is None
         assert not parent.findChildren(QProgressDialog)
-    assert done == [(0, False, [])] * 3
+    assert done == [OcrResult(1, skipped=1)] * 3
     live.close()
 
 
@@ -457,9 +455,10 @@ def test_ocr_cancel_keeps_completed_pages(qt_app, tmp_path, monkeypatch):
     started = threading.Event()
     release = threading.Event()
     calls = []
+    status = []
 
     def recognize(doc, page_num, **kwargs):
-        calls.append(page_num)
+        calls.append((page_num, kwargs["language"]))
         started.set()
         assert release.wait(5)
         return [(10.0, 12.0, 80.0, 24.0, "OCRDONE")]
@@ -468,13 +467,16 @@ def test_ocr_cancel_keeps_completed_pages(qt_app, tmp_path, monkeypatch):
     window = MainWindow()
     window.open_paths([a_scanned_pdf(tmp_path / "cancel.pdf")])
     view = window.view
-    view.enhance_for_search()
+    view.status_message.connect(status.append)
+    view.enhance_for_search(language="eng+spa")
     assert started.wait(5)
     dialog = view.findChild(QProgressDialog)
     dialog.canceled.emit()
     release.set()
     _wait_for_ocr(qt_app, lambda: view._ocr_thread is None)
-    assert calls == [0]
+    assert calls == [(0, "eng+spa")]
+    assert any("1 enhanced" in line and "1 unchecked" in line and "(stopped)" in line
+               for line in status)
     assert view.is_dirty()
     assert view.document().doc[0].search_for("OCRDONE")
     assert not view.document().doc[1].search_for("OCRDONE")
@@ -520,9 +522,9 @@ def test_ocr_preserves_the_encrypted_save_path(qt_app, tmp_path):
     original = live.doc
     results = []
     parent = QWidget()
-    run_ocr_enhance(parent, live, lambda *args: results.append(args))
+    run_ocr_enhance(parent, live, results.append)
     _wait_for_ocr(qt_app, lambda: bool(results))
-    assert results == [(1, False, [])]
+    assert results == [OcrResult(1, enhanced=1)]
     assert live.doc is original
     assert live.is_encrypted()
     assert live.save_plan().keeps_encryption
@@ -533,3 +535,168 @@ def test_ocr_preserves_the_encrypted_save_path(qt_app, tmp_path):
         assert result.needs_pass
         assert result.authenticate("test-reader")
         assert result[0].search_for("RASTER TEST")
+
+
+
+def _language_scan(path, lines):
+    with fitz.open() as original:
+        page = original.new_page(width=600, height=300)
+        for i, text in enumerate(lines):
+            page.insert_text((36, 60 + i * 39), text, fontsize=24)
+        image = page.get_pixmap(dpi=230)
+    with fitz.open() as scanned:
+        scanned.new_page(width=600, height=300).insert_image(
+            fitz.Rect(0, 0, 600, 300), pixmap=image)
+        scanned.save(path)
+
+
+@pytest.mark.parametrize(("language", "english_lines"), (("spa", []), ("eng+spa", [
+    "Maintenance inspection checklist",
+    "Verify pressure and voltage before startup",
+])))
+def test_spanish_and_bilingual_scan_can_be_found_after_save_and_reopen(
+        qt_app, tmp_path, monkeypatch, language, english_lines):
+    from ui.main_window import MainWindow
+
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+    path = tmp_path / f"{language}.pdf"
+    _language_scan(path, [
+        "Señalización y recepción",
+        "Información técnica de la estación",
+        "Rápida identificación de la conexión",
+        *english_lines,
+    ])
+    window = MainWindow()
+    window.show()
+    window.open_paths([str(path)])
+    view = window.view
+    try:
+        original = view.document().doc[0]
+        before = original.get_pixmap().samples
+        assert not original.get_text().strip()
+        view.enhance_for_search(language=language)
+        _wait_for_ocr(qt_app, lambda: view._ocr_thread is None)
+        assert view.save_pdf()
+        view.clear_document()
+        assert view.open_path(str(path))
+        assert view.document().doc[0].get_pixmap().samples == before
+
+        view.open_search()
+        queries = ["Señalización y recepción", "Información técnica", "Rápida identificación"]
+        if english_lines:
+            queries.append("Maintenance inspection checklist")
+        for term in queries:
+            view._search_bar._edit.setText(term)
+            view._search_bar._edit.returnPressed.emit()
+            _wait_for_ocr(qt_app, lambda: view._search_term == term and bool(view._search_hits))
+            assert [page for page, _ in view._search_hits] == [0]
+    finally:
+        view.teardown()
+        window.deleteLater()
+
+
+def test_language_picker_wires_existing_ocr_action(qt_app, tmp_path, monkeypatch):
+    from ui.main_window import MainWindow
+    from ui.ocr_dialog import OcrOptionsDialog
+
+    window = MainWindow()
+    window.open_paths([a_scanned_pdf(tmp_path / "scope.pdf", pages=3)])
+    view = window.view
+    calls = []
+
+    def select_options(dialog):
+        assert [dialog.languages.itemData(i) for i in range(dialog.languages.count())] == [
+            "eng", "spa", "eng+spa",
+        ]
+        assert [dialog.pages.itemData(i) for i in range(dialog.pages.count())] == [
+            [0], [1, 2], None,
+        ]
+        dialog.languages.setCurrentIndex(2)
+        dialog.pages.setCurrentIndex(1)
+        return dialog.DialogCode.Accepted
+
+    monkeypatch.setattr(OcrOptionsDialog, "exec", select_options)
+    monkeypatch.setattr(view, "selected_page_rows", lambda: [1, 2])
+    monkeypatch.setattr(view, "enhance_for_search",
+                        lambda pages, *, language: calls.append((pages, language)))
+    try:
+        window.enhance_for_search()
+        assert calls == [([1, 2], "eng+spa")]
+    finally:
+        view.teardown()
+        window.deleteLater()
+
+
+def test_a_bilingual_scan_requires_both_requested_models(tmp_path, monkeypatch):
+    import shutil
+
+    model_dir = tmp_path / "english-only"
+    model_dir.mkdir()
+    shutil.copyfile(REPO / "assets/tessdata/eng.traineddata", model_dir / "eng.traineddata")
+    monkeypatch.setenv("TESSDATA_PREFIX", str(model_dir))
+    path = a_scanned_pdf(tmp_path / "no-spanish.pdf")
+    worker = OCRWorker(path, language="eng+spa")
+    received = []
+    worker.finished.connect(received.append)
+    worker.run()
+    [result] = received
+    assert not result.words
+    assert not result.skipped
+    [(page, reason)] = result.errors
+    assert page == -1
+    assert "spa.traineddata" in reason
+    assert "unset TESSDATA_PREFIX" in reason
+
+
+def test_retry_processes_only_failed_pages_with_same_language(qt_app, tmp_path, monkeypatch):
+    from ui.main_window import MainWindow
+
+    calls = []
+    status = []
+
+    def recognize(doc, page_num, *, language, dpi):
+        attempt = calls.count((page_num, language))
+        calls.append((page_num, language))
+        if page_num == 0:
+            return []
+        if page_num == 1 and not attempt:
+            raise RuntimeError("Synthetic page could not be rasterized")
+        return [(10.0, 12.0, 140.0, 24.0, "Señalización")]
+
+    def retry(dialog):
+        assert "1 enhanced" in dialog.text()
+        assert "1 skipped" in dialog.text()
+        assert "1 failed" in dialog.text()
+        assert "Page 2" in dialog.informativeText()
+        next(button for button in dialog.buttons() if button.text() == "Retry failed pages").click()
+        return 0
+
+    monkeypatch.setattr(PDFDocument, "recognize_ocr_page", recognize)
+    monkeypatch.setattr(QMessageBox, "exec", retry)
+    window = MainWindow()
+    window.open_paths([a_scanned_pdf(tmp_path / "retry.pdf", pages=3)])
+    view = window.view
+    view.status_message.connect(status.append)
+    try:
+        view.enhance_for_search(language="spa")
+        _wait_for_ocr(qt_app, lambda: view._ocr_thread is None)
+        assert calls == [(0, "spa"), (1, "spa"), (2, "spa"), (1, "spa")]
+        assert len(view.document().doc[1].search_for("Señalización")) == 1
+        assert len(view.document().doc[2].search_for("Señalización")) == 1
+        assert any("1 enhanced" in line and "0 failed" in line for line in status)
+    finally:
+        view.teardown()
+        window.deleteLater()
+
+
+def test_bundled_ocr_models_match_pinned_release():
+    from hashlib import sha256
+
+    expected = {
+        "eng": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+        "spa": "6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464",
+    }
+    directory = REPO / "assets/tessdata"
+    for language, digest in expected.items():
+        assert sha256((directory / f"{language}.traineddata").read_bytes()).hexdigest() == digest
+    assert (directory / "LICENSE-APACHE-2.0.txt").is_file()

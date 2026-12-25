@@ -1,5 +1,28 @@
 # rapid-pdf rendering & performance
 
+## RapidPDF 2.1.0 drawing-pack check
+
+The public Planning Inspectorate scheme layout plans contain 9 A4 pages and
+12 A1 drawing sheets. The original file also contains three outline entries
+and 18 internal page links. The Windows check followed an internal link and a
+nested bookmark, then verified page, zoom, and scroll restoration. A separate
+copy added a custom page label for a typed Go to page check.
+[Planning Inspectorate drawing pack](https://nsip-documents.planninginspectorate.gov.uk/published-documents/TR010030-000916-TR010030_Volume_2.8%20%281%29%20-%20Scheme%20Layout%20Plans%20%28Sheets%201-10%20of%2031%29.pdf)
+
+| Same-file Windows measurement | 2.0.0 p95 | 2.1.0 p95 | Samples per build |
+|---|---:|---:|---:|
+| Open through first usable page | 1,174 ms | 665 ms | 5 |
+| Cold turns to A1 drawings | 5,587 ms | 5,546 ms | 20 |
+| Warm A1 revisits | 9.7 ms | 13.4 ms | 10 |
+| First frame of a zoom gesture | 10.2 ms | 10.1 ms | 5 |
+
+At 400% zoom, viewport refinement finished in 0.64 seconds on one A1 sheet
+and 3.28 seconds on a denser sheet. Detail arrived progressively from a
+separate process. The viewport kept showing the base render during the wait,
+and the longest gap between UI timer pulses during those requests was 38 ms.
+The two refined viewports each held about 2.45 MiB of tile pixels. Cold turns
+still include the whole-page render and visible thumbnail work.
+
 ## RapidPDF 2.0.0 release check
 
 `python tools/measure_editor.py --fixtures <folder> --runs 5` generates and

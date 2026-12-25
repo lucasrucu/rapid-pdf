@@ -1,6 +1,13 @@
 import os
 import pathlib
 import sys
+
+# Run the isolated raster process before importing Qt or registering an instance.
+if __name__ == "__main__" and sys.argv[1:] == ["--rapid-pdf-detail-worker"]:
+    from core.page_detail_worker import run
+
+    raise SystemExit(run())
+
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QIcon
 

@@ -61,7 +61,7 @@ def qt_app():
     yield QApplication.instance() or QApplication([])
 
 
-def _text_pdf(tmp_path, name="text.pdf", rotation=0):
+def _text_pdf(tmp_path, name="text.pdf", rotation=0, cropped=False):
     """Two pages: one carrying two lines of tag-shaped text, one blank.
 
     The blank second page is the stand-in for a scan. It is not an image of
@@ -72,6 +72,8 @@ def _text_pdf(tmp_path, name="text.pdf", rotation=0):
     page = raw.new_page(width=400, height=500)
     page.insert_text((50, 100), " ".join(LINE_ONE), fontsize=14)
     page.insert_text((50, 140), " ".join(LINE_TWO), fontsize=14)
+    if cropped:
+        page.set_cropbox(fitz.Rect(20, 40, 380, 450))
     if rotation:
         page.set_rotation(rotation)
     raw.new_page(width=400, height=500)
@@ -538,3 +540,175 @@ def test_the_selection_signal_reports_the_length_and_then_zero(canvas):
     assert seen[-1] == len("4100-PU-001")
     canvas.clear_text_selection()
     assert seen[-1] == 0
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("cropped", [False, True])
+def test_highlight_text_quads_match_selected_words_in_native_pdf(qt_app, tmp_path, rotation, cropped):
+    from ui.canvas import TextHighlightItem
+    path = _text_pdf(tmp_path, rotation=rotation, cropped=cropped)
+    canvas, doc = _canvas_for(path, 1.5)
+    words = canvas.page_words()
+    _drag(canvas, words[1].rect.center(), words[4].rect.center())
+    assert canvas.selected_text() == "4100-PU-001 SUCTION\nVALVE 4100-HV-002"
+    assert canvas.highlight_text_selection()
+    assert not canvas.has_text_selection()
+    assert canvas.undo_stack.count() == 1
+    item, = canvas.scene().selectedItems()
+    assert isinstance(item, TextHighlightItem)
+    assert len(item.quads) == 2
+    canvas.undo_stack.undo()
+    assert not canvas.get_all_annotation_dicts(0)
+    canvas.undo_stack.redo()
+
+    expected = []
+    for phrase in ["4100-PU-001 SUCTION", "VALVE 4100-HV-002"]:
+        quad, = doc.doc[0].search_for(phrase, quads=True)
+        expected.extend((point.x, point.y) for point in quad)
+    model = canvas.export_annotation_model()
+    doc.write_annotations(0, canvas.get_all_annotation_dicts(0))
+    doc.write_annotation_model(model)
+    assert doc.save()
+    with fitz.open(path) as independently_opened:
+        page = independently_opened[0]
+        annot, = list(page.annots())
+        assert annot.type[1] == "Highlight"
+        assert annot.opacity == pytest.approx(0.45)
+        assert len(annot.vertices) == len(expected)
+        for actual, match in zip(annot.vertices, expected):
+            assert actual == pytest.approx(match, abs=0.002)
+        rgba = page.get_pixmap()
+        assert any(r > 220 and g > 220 and b < 220
+                   for r, g, b in zip(rgba.samples[::3], rgba.samples[1::3], rgba.samples[2::3]))
+
+    restored = doc.read_annotation_model()
+    assert restored == model
+    canvas.set_document(doc)
+    assert canvas.load_annotation_model(restored)
+    item, = canvas._page_annotations[0]
+    item.setSelected(True)
+    canvas.set_opacity(0.7)
+    assert canvas.get_all_annotation_dicts(0)[0]["opacity"] == pytest.approx(0.7)
+    assert len(item.quads) == 2
+    canvas.set_document(None)
+    doc.close()
+
+
+def test_highlight_command_is_discoverable_and_tracks_active_selection(qt_app, tmp_path):
+    from ui.main_window import MainWindow
+    from ui.page_commands import request_rotation
+    from PySide6.QtCore import QPoint, QTimer
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QMenu
+
+    window = MainWindow()
+    window.open_paths([_text_pdf(tmp_path)])
+    view = window.view
+    canvas = view._canvas
+    action = window._highlight_text_action
+    assert action.shortcut().toString() == "Ctrl+Shift+H"
+    assert not action.isEnabled()
+    assert canvas.select_all_text()
+    assert action.isEnabled()
+    labels = []
+
+    def dismiss_popup():
+        menu = canvas.findChildren(QMenu)[-1]
+        labels.extend(action.text() for action in menu.actions())
+        menu.close()
+
+    QTimer.singleShot(0, dismiss_popup)
+    point = QPoint(1, 1)
+    canvas.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, point))
+    assert labels == ["Highlight Selected Text", "Copy"]
+    action.trigger()
+    assert not action.isEnabled()
+    before, = canvas.get_all_annotation_dicts(0)
+    assert request_rotation(view, [0], 90)
+    turned, = canvas.get_all_annotation_dicts(0)
+    derotate = view._doc.doc[0].derotation_matrix
+    for expected, rotated in zip(before["quads"], turned["quads"]):
+        for p, q in zip(expected, rotated * derotate):
+            assert (q.x, q.y) == pytest.approx((p.x, p.y), abs=0.001)
+    view.undo_stack().undo()
+    undone, = canvas.get_all_annotation_dicts(0)
+    assert undone == before
+    assert window.save_pdf()
+    window._force_quit = True
+    window.close()
+
+
+def test_arrow_draws_native_tip_and_keeps_style_in_print_and_reopen(qt_app, tmp_path):
+    from ui.canvas import ArrowAnnotationItem
+    from ui.print_support import close_render, markup_baked_copy
+    path = _text_pdf(tmp_path, rotation=90, cropped=True)
+    canvas, doc = _canvas_for(path, 1.5)
+    canvas.set_tool("arrow")
+    canvas.set_stroke_color(QColor("blue"))
+    canvas.set_opacity(0.65)
+    canvas.set_line_width(3)
+    _drag(canvas, QPointF(100, 260), QPointF(230, 305), Qt.KeyboardModifier.ShiftModifier)
+    item, = canvas.scene().selectedItems()
+    assert isinstance(item, ArrowAnnotationItem)
+    assert item.line().p2().x() > item.line().p1().x()
+    assert item.line().p2().y() == pytest.approx(item.line().p1().y())
+    assert not item._arrowhead().isEmpty()
+    assert isinstance(item.clone(), ArrowAnnotationItem)
+    row, = canvas.get_all_annotation_dicts(0)
+    assert row["type"] == "arrow"
+    assert row["opacity"] == pytest.approx(0.65)
+    assert row["line_width"] == 3
+    assert row["color"] == (0.0, 0.0, 1.0)
+
+    def check_native(page):
+        arrow, = list(page.annots())
+        assert arrow.type[1] == "Line"
+        assert arrow.line_ends == (fitz.PDF_ANNOT_LE_NONE, fitz.PDF_ANNOT_LE_OPEN_ARROW)
+        assert arrow.opacity == pytest.approx(0.65)
+        assert arrow.border["width"] == 3
+        assert arrow.colors["stroke"] == [0.0, 0.0, 1.0]
+        tip = row["p2"] * page.derotation_matrix
+        assert arrow.vertices[1] == pytest.approx((tip.x, tip.y))
+
+    print_copy = markup_baked_copy(doc, canvas)
+    try:
+        check_native(print_copy.doc[0])
+    finally:
+        close_render(print_copy)
+    model = canvas.export_annotation_model()
+    doc.write_annotations(0, [row])
+    doc.write_annotation_model(model)
+    assert doc.save()
+    check_native(doc.doc[0])
+    canvas.set_document(doc)
+    assert canvas.load_annotation_model(doc.read_annotation_model())
+    restored, = canvas._page_annotations[0]
+    assert isinstance(restored, ArrowAnnotationItem)
+    assert restored.to_annotation_dict(canvas.raster_scale()) == row
+    canvas.set_document(None)
+    doc.close()
+
+
+@pytest.mark.parametrize("word_rotation", [90, 180, 270])
+@pytest.mark.parametrize("page_rotation", [0, 90])
+def test_highlight_uses_intrinsic_label_direction(qt_app, tmp_path, word_rotation, page_rotation):
+    path = tmp_path / "vertical-text.pdf"
+    with fitz.open() as raw:
+        page = raw.new_page(width=500, height=500)
+        page.insert_text((230, 230), "VALVE TAG", rotate=word_rotation, fontsize=18)
+        page.set_cropbox(fitz.Rect(10, 25, 475, 470))
+        page.set_rotation(page_rotation)
+        raw.save(path)
+    canvas, doc = _canvas_for(path, 1.5)
+    assert canvas.select_all_text()
+    assert canvas.highlight_text_selection()
+    page = doc.doc[0]
+    expected, = page.search_for("VALVE TAG", quads=True)
+    doc.write_annotations(0, canvas.get_all_annotation_dicts(0))
+    highlight, = list(page.annots())
+    for actual, point in zip(highlight.vertices, expected):
+        assert actual == pytest.approx((point.x, point.y), abs=0.002)
+    # A wrongly ordered vertical quad expands the marker sideways several times.
+    assert highlight.rect.get_area() < 1.35 * expected.rect.get_area()
+    canvas.set_document(None)
+    doc.close()

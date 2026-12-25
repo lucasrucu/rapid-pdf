@@ -285,6 +285,7 @@ class MainWindow(QMainWindow):
         self._update_notice.apply_palette(palette)
         self._title_bar.apply_palette(palette)
         self._retint_fit_icons(palette)
+        self._retint_navigation_icons(palette)
         if hasattr(self, "_theme_action"):
             dark = self._theme.is_dark
             self._theme_action.setText("Light Mode" if dark else "Dark Mode")
@@ -669,6 +670,9 @@ class MainWindow(QMainWindow):
         # out left to right in the order they're added, so this one is added first.
         self._page_jump = PageJump()
         self._page_jump.page_requested.connect(self._on_page_jump)
+        self._page_jump.set_label_resolver(self._lookup_page_label)
+        self._page_jump.label_not_found.connect(
+            lambda: self._status_message("No page matches that PDF label."))
         self._status.addPermanentWidget(self._page_jump)
 
         self._zoom_display = QLabel()
@@ -792,6 +796,8 @@ class MainWindow(QMainWindow):
         ("page_changed", "_on_view_page_changed"),
         ("fit_mode_broken", "_on_fit_mode_broken"),
         ("zoom_changed", "_update_zoom_display"),
+        ("navigation_changed", "_update_navigation_controls"),
+        ("highlight_availability_changed", "_update_highlight_action"),
         ("default_fit_requested", "_apply_default_fit"),
     )
 
@@ -825,7 +831,9 @@ class MainWindow(QMainWindow):
         """A different document came to the front. Rebind everything it drives."""
         if previous is not None:
             self._disconnect_view(previous)
+        self._update_highlight_action()
         if current is None:
+            self._update_navigation_controls()
             self._page_jump.set_total(0)
             self._update_zoom_display()
             self._update_title()
@@ -837,6 +845,7 @@ class MainWindow(QMainWindow):
         # stop showing the tab that just left.
         current.refresh_chrome()
         self._update_zoom_display()
+        self._update_navigation_controls()
 
     def _rebuild_undo_actions(self):
         """Point Edit > Undo / Redo at this WINDOW's history. Once, not per tab.
@@ -913,6 +922,7 @@ class MainWindow(QMainWindow):
         if view is not None and view.has_document():
             self._page_jump.set_total(view.page_count())
             self._page_jump.set_current_page(page_num)
+            self._page_jump.set_display_label(view.current_page_label())
         else:
             self._page_jump.set_total(0)
 
@@ -929,6 +939,59 @@ class MainWindow(QMainWindow):
         mode = self.fit_mode_labels().get(view.fit_mode(), "Manual zoom")
         self._zoom_display.setToolTip(mode)
         self._zoom_display.show()
+
+    def _build_navigation_group(self):
+        widget = QWidget()
+        widget.setObjectName("fitGroup")
+        layout = QHBoxLayout(widget)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(1)
+        for action, glyph in (
+            (self._back_action, "mdi6.arrow-left"),
+            (self._forward_action, "mdi6.arrow-right"),
+            (self._bookmarks_action, "mdi6.bookmark-outline"),
+        ):
+            button = QToolButton()
+            button.setObjectName("fitmode")
+            button.setDefaultAction(action)
+            button.setAccessibleName(action.text())
+            button.setToolTip(f"{action.text()} ({action.shortcut().toString()})")
+            button.setIconSize(QSize(15, 15))
+            button.setProperty("navigationGlyph", glyph)
+            layout.addWidget(button)
+        return widget
+
+    def _retint_navigation_icons(self, palette):
+        for button in self._navigation_group.findChildren(QToolButton):
+            color = palette.accent_text if button.isChecked() else palette.text_dim
+            icon = themed_icon(button.property("navigationGlyph"), color)
+            button.defaultAction().setIcon(icon)
+            button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextOnly if icon.isNull() else Qt.ToolButtonStyle.ToolButtonIconOnly)
+
+    def _update_navigation_controls(self):
+        view = self.view
+        available = view is not None and view.has_document()
+        self._back_action.setEnabled(available and view.can_navigate_back())
+        self._forward_action.setEnabled(available and view.can_navigate_forward())
+        self._bookmarks_action.setEnabled(available)
+        self._bookmarks_action.setChecked(available and view.bookmarks_visible())
+        self._navigation_group.setVisible(available)
+        self._retint_navigation_icons(self._theme.palette)
+        if view is not None:
+            self._sync_fit_group(view)
+
+    def _navigate_back(self):
+        if self.view is not None:
+            self.view.navigate_back()
+
+    def _navigate_forward(self):
+        if self.view is not None:
+            self.view.navigate_forward()
+
+    def _set_bookmarks_visible(self, visible):
+        if self.view is not None:
+            self.view.set_bookmarks_visible(visible)
 
     def _build_fit_group(self) -> QWidget:
         """The view-mode control: one icon per mode, exactly one of them active.
@@ -1021,6 +1084,9 @@ class MainWindow(QMainWindow):
         self._add_action(em, "Find…", self._open_search, QKeySequence.StandardKey.Find)
         em.addSeparator()
         self._add_action(em, "Copy", self.copy_selection, QKeySequence.StandardKey.Copy)
+        self._highlight_text_action = self._add_action(
+            em, "Highlight Selected Text", self.highlight_selected_text, "Ctrl+Shift+H")
+        self._highlight_text_action.setEnabled(False)
         self._add_action(em, "Paste", self.paste, QKeySequence.StandardKey.Paste)
         self._add_action(em, "Delete Selected", self._delete_key,
                          QKeySequence.StandardKey.Delete)
@@ -1033,6 +1099,9 @@ class MainWindow(QMainWindow):
 
         pm = mb.addMenu("Page")
         self._add_action(pm, "Go to Page…", self._focus_page_jump, "Ctrl+G")
+        self._back_action = self._add_action(pm, "Back", self._navigate_back, "Alt+Left")
+        self._forward_action = self._add_action(pm, "Forward", self._navigate_forward, "Alt+Right")
+        pm.addSeparator()
         self._add_action(pm, "Delete Current Page", self.delete_current_page)
         pm.addSeparator()
         self._add_action(pm, "Rotate Right 90", lambda: self._rotate(90), "Ctrl+R")
@@ -1046,6 +1115,11 @@ class MainWindow(QMainWindow):
         self._panel_action.setShortcut("Ctrl+B")
         self._panel_action.toggled.connect(self._on_panel_toggled)
         vm.addAction(self._panel_action)
+        self._bookmarks_action = self._add_action(
+            vm, "Bookmarks", self._set_bookmarks_visible, "Ctrl+Shift+B")
+        self._bookmarks_action.setCheckable(True)
+        self._navigation_group = self._build_navigation_group()
+        self._status.insertPermanentWidget(0, self._navigation_group)
         panel_visible = settings().view.page_panel_visible
         self._panel_action.setChecked(panel_visible)
         # Views are built after this runs and read the action for their initial
@@ -1181,6 +1255,7 @@ class MainWindow(QMainWindow):
             action.setShortcut(shortcut)
         action.triggered.connect(slot)
         menu.addAction(action)
+        return action
 
     def _setup_shortcuts(self):
         # Window level on purpose: two live views each owning a QShortcut for
@@ -1616,6 +1691,15 @@ class MainWindow(QMainWindow):
         else:
             view._page_panel.rotate_selection(delta)
 
+    def _update_highlight_action(self):
+        view = self.view
+        self._highlight_text_action.setEnabled(view is not None and view.can_highlight_text())
+
+    def highlight_selected_text(self):
+        view = self.view
+        if view is not None:
+            view.highlight_selected_text()
+
     def _bring_to_front(self):
         self.view.bring_to_front()
 
@@ -1650,6 +1734,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # The status bar's page box
     # ------------------------------------------------------------------
+
+    def _lookup_page_label(self, label):
+        view = self.view
+        return view.lookup_page_label(label) if view is not None else None
 
     def _focus_page_jump(self):
         """Ctrl+G / Page > Go to Page. Puts the cursor in the status-bar page box."""

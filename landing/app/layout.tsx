@@ -22,12 +22,14 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://rapidpdf.qori.land"),
   title: `${SITE.name}: ${SITE.tagline}`,
   description: SITE.description,
+  alternates: { canonical: "/" },
   openGraph: {
     title: `${SITE.name}: ${SITE.tagline}`,
     description: SITE.description,
     url: "https://rapidpdf.qori.land",
     siteName: SITE.name,
     type: "website",
+    images: [{ url: "/shots/editor-selected.png", width: 1400, height: 925 }],
   },
 };
 

@@ -10,6 +10,13 @@ Releases before 1.6.0 were written up on the
 [Releases page](https://github.com/lucasrucu/rapid-pdf/releases) and are not
 backfilled here.
 
+## [2.1.0]
+
+- At deep zoom, sharpen the visible region of the drawing in a separate process after motion settles.
+- Open the PDF bookmark outline, jump to a page by its label, and use Back and Forward to restore the page, zoom, and scroll position. Select mode follows internal PDF links.
+- Save named markup styles and apply them to a compatible selection or the next drawing. Highlight selected page text and draw native arrow callouts.
+- Choose English, Spanish, or both when running OCR. See which requested pages were enhanced, skipped, or failed.
+
 ## [2.0.0]
 
 ### Editor and document workflow
