@@ -17,6 +17,7 @@ class SearchBar(QWidget):
     next_requested = Signal()
     prev_requested = Signal()
     closed = Signal()
+    ocr_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -49,6 +50,13 @@ class SearchBar(QWidget):
         layout.addWidget(self._count)
 
         layout.addStretch()
+
+        ocr = QToolButton()
+        ocr.setText("OCR…")
+        ocr.setToolTip("Make scanned pages searchable")
+        ocr.setAccessibleName("Make scanned pages searchable")
+        ocr.clicked.connect(self.ocr_requested)
+        layout.addWidget(ocr)
 
         close = QToolButton()
         close.setText("✕")

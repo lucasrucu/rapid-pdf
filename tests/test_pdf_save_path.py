@@ -329,7 +329,7 @@ def test_a_signed_document_can_be_saved_twice_in_a_row(signed_pdf):
     assert contents == ["two"]
 
 
-def test_an_ocr_rebuilt_document_cannot_be_appended_to(signed_pdf):
+def test_a_document_replaced_from_bytes_cannot_be_appended_to(signed_pdf):
     """replace_from_bytes keeps the path but drops the file behind it.
 
     Everything that looks like an in-place save still says yes here (`path` is

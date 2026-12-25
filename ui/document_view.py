@@ -84,14 +84,14 @@ way to remove a page ever turns up, it goes through those two methods too.
 import os
 import uuid
 
-from PySide6.QtCore import QElapsedTimer, Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QMessageBox, QTabWidget, QVBoxLayout,
     QWidget,
 )
 
-from core.ocr_worker import run_ocr_enhance
+from core.ocr_worker import ocr_file_stamp, run_ocr_enhance
 from core.page_ops import is_permutation
 from core.pdf_document import PDFDocument
 from core.settings import dialog_start_dir, remember_dialog_dir
@@ -277,7 +277,8 @@ class DocumentView(QWidget):
         self._active = True
         self._ocr_thread = None  # active OCR QThread, or None when idle
         self._ocr_worker = None  # keep a ref alive alongside the thread
-        self._ocr_closing = False  # set by _shutdown_ocr; see its docstring
+        self._ocr_job = None
+        self._ocr_file_stamp = None
         # Rows the page panel should end up with highlighted after the next
         # structural edit (the pages that were just moved). Consumed once.
         self._pending_page_selection = None
@@ -355,6 +356,7 @@ class DocumentView(QWidget):
         self._search_bar.next_requested.connect(lambda: self._search_step(1))
         self._search_bar.prev_requested.connect(lambda: self._search_step(-1))
         self._search_bar.closed.connect(self._on_search_closed)
+        self._search_bar.ocr_requested.connect(self.choose_ocr_scope)
         # Re-apply highlights once a (debounced) page render lands, since
         # _load_page clears any overlays that belonged to the previous page.
         self._canvas.page_loaded.connect(self._on_canvas_page_loaded)
@@ -712,11 +714,9 @@ class DocumentView(QWidget):
         away. Both are stopped and JOINED here, so nothing this view started
         outlives it. See ui/worker.py.
 
-        The OCR QThread is the third one, and it is not managed by
-        `ui/worker.py`: `run_ocr_enhance` parents it directly to this widget
-        (see `core/ocr_worker.py`), so `_shutdown_ocr` has to be called ahead
-        of `deleteLater` reaching it, or Qt destroys a running QThread, which
-        is undefined behaviour in PySide6.
+        OCR has a detached thread and can only apply its result while this
+        view owns the current job. Revoke that ownership before releasing the
+        live PDF.
         """
         self._shutdown_ocr()
         if self._searcher is not None:
@@ -730,52 +730,19 @@ class DocumentView(QWidget):
         self._doc.close()
 
     def _shutdown_ocr(self):
-        """Cancel any in-flight "Enhance for Search" pass and wait for it to
-        actually stop, before anything here touches `self._doc` or lets this
-        widget be torn down.
-
-        Two things go wrong without this. `run_ocr_enhance` parents its
-        QThread to this widget, and destroying a QThread while it is still
-        running is undefined behaviour in PySide6 (a plausible crash), so a
-        close that reaches `deleteLater` mid-OCR is not safe. And if the
-        thread instead survives past `self._doc.close()`,
-        `_OcrUiController.on_thread_finished` calls `replace_from_bytes` on
-        the document that was just closed, silently resurrecting it with
-        OCR'd content. Cancelling and waiting HERE, before `clear_document`
-        or `teardown` do anything else, closes both races at once: by the
-        time either goes on to touch `self._doc`, there is no OCR thread left
-        that could still land on it.
-
-        A raw `self._ocr_thread.wait()` would deadlock: `on_worker_finished`
-        is what calls `thread.quit()`, and it only runs once Qt delivers its
-        queued cross-thread connection, which needs THIS (UI) thread's event
-        loop pumped. So this pumps events instead, watching `self._ocr_thread`
-        itself -- cleared by `_on_ocr_finished` only once the result has
-        already been applied (or dropped) -- rather than the QThread's own
-        running state.
-
-        `self._ocr_closing` is what keeps a NORMAL completion, landing while
-        this waits, from doing normal-completion things: `_on_ocr_finished`
-        checks it and skips straight past the canvas/panel refresh and the
-        "Save Now?" prompt, because a document about to be closed has nothing
-        left worth refreshing, and a modal prompt there would freeze this
-        close on a question nobody asked.
-        """
-        if self._ocr_thread is None:
+        """Discard any result for this view and let native OCR finish safely."""
+        if self._ocr_worker is None:
             return
-        self._ocr_closing = True
-        if self._ocr_worker is not None:
-            self._ocr_worker.cancel()
-        deadline = QElapsedTimer()
-        deadline.start()
-        while self._ocr_thread is not None and deadline.elapsed() < SHUTDOWN_WAIT_MS:
-            QApplication.processEvents()
-        if self._ocr_thread is not None:
-            # Should not happen: OCRWorker.run() emits `finished`
-            # unconditionally, cancelled or not. Logged rather than looped
-            # forever, the same trade `BackgroundTask.shutdown` makes for
-            # every other worker in the app.
-            print("OCR thread did not stop on close; abandoning it")
+        self._ocr_job = None
+        self._ocr_worker.cancel()
+        thread = self._ocr_thread
+        if thread is not None:
+            # The detached thread also survives a slow, uncancellable native
+            # call. Its callback cannot touch a closed or newly opened PDF.
+            thread.wait(SHUTDOWN_WAIT_MS)
+        self._ocr_thread = None
+        self._ocr_worker = None
+        QApplication.processEvents()
 
     # ------------------------------------------------------------------
     # File operations
@@ -806,6 +773,7 @@ class DocumentView(QWidget):
         """
         if self._doc.doc:
             return False
+        ocr_stamp = ocr_file_stamp(path)
         if not self._load_document(path):
             if self._open_cancelled or self._open_error_reported:
                 # Either the user cancelled the read, in which case there is
@@ -825,6 +793,7 @@ class DocumentView(QWidget):
                     self.window(), "Error",
                     self._doc.last_open_error or f"Could not open:\n{path}")
                 return False
+        self._ocr_file_stamp = ocr_stamp
         self._reset_revisions()       # freshly opened, in sync with disk
         self._canvas.set_document(self._doc)
         self._current_page = 0
@@ -1126,6 +1095,7 @@ class DocumentView(QWidget):
         self._search_bar.hide()
         self._on_search_closed()
         self._doc.close()
+        self._ocr_file_stamp = None
         self._reset_revisions()
         self._canvas.set_document(self._doc)
         self._page_panel.set_document(self._doc)
@@ -1152,6 +1122,7 @@ class DocumentView(QWidget):
         self._forced_dirty = False
         self._saved_rev = self._rev
         self._dirty = False
+        self._ocr_file_stamp = ocr_file_stamp(self._doc.path)
         # The file on disk is the document again, so the search thread can go
         # back to reading it rather than a serialised copy.
         self._invalidate_search_source()
@@ -1267,106 +1238,102 @@ class DocumentView(QWidget):
         self.title_changed.emit()
         self._update_status()
 
-    def enhance_for_search(self):
-        """Run OCR once, on demand, over every page that doesn't already have
-        an extractable text layer, so scanned/image-only pages become
-        searchable. Runs on a background thread with a progress dialog; the
-        normal editing UI stays responsive and untouched while it runs.
-        """
-        if not self._doc.doc:
+    def choose_ocr_scope(self):
+        """Choose which pages to check from the File menu or Find."""
+        if not self._doc.is_open():
+            QMessageBox.warning(self.window(), "No PDF", "Open a PDF first.")
+            return
+        dialog = QMessageBox(self.window())
+        dialog.setWindowTitle("Enhance for Search")
+        dialog.setText("Which pages should RapidPDF make searchable?")
+        dialog.setInformativeText("OCR adds a text layer and preserves the original page appearance.")
+        current = dialog.addButton("Current page", QMessageBox.ButtonRole.ActionRole)
+        selection = sorted(set(self.selected_page_rows()))
+        selected = None
+        if len(selection) > 1:
+            selected = dialog.addButton(f"Selected pages ({len(selection)})",
+                                        QMessageBox.ButtonRole.ActionRole)
+        entire = dialog.addButton("Entire PDF", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(current)
+        dialog.exec()
+        choice = dialog.clickedButton()
+        if choice == current:
+            self.enhance_for_search([self._current_page])
+        elif selected is not None and choice == selected:
+            self.enhance_for_search(selection)
+        elif choice == entire:
+            self.enhance_for_search()
+
+    def enhance_for_search(self, page_nums=None):
+        if not self._doc.is_open():
             QMessageBox.warning(self.window(), "No PDF", "Open a PDF first.")
             return
         if self._ocr_thread is not None:
-            QMessageBox.information(self.window(), "OCR In Progress",
-                                    "Already enhancing this document.")
+            self._update_status("OCR is already running for this PDF.")
             return
+        if page_nums is not None:
+            page_nums = tuple(sorted({page for page in page_nums if 0 <= page < self.page_count()}))
+            if not page_nums:
+                return
 
-        # Bake current edits into the live doc first (same as a normal save)
-        # so OCR runs against the up-to-date page content, not stale markup.
-        self._flush_annotations()
+        # A clean document can be opened directly in the worker. Unsaved edits
+        # and authorized encrypted documents need a private in-memory snapshot.
+        source_path = None
+        if (self._ocr_file_stamp and not self.is_dirty() and not self._doc.is_encrypted()
+                and ocr_file_stamp(self._doc.path) == self._ocr_file_stamp):
+            source_path = self._doc.path
 
-        # A fresh run, not one a previous close cut short: it deserves the
-        # normal completion (canvas refresh, "Save Now?") if it finishes on
-        # its own. See `_shutdown_ocr`.
-        self._ocr_closing = False
-        self.status_message.emit("Enhancing for search (OCR)…")
-        self._ocr_thread, self._ocr_worker = run_ocr_enhance(
-            self, self._doc, self._on_ocr_finished
-        )
+        job = self._ocr_job = object()
+        revision = self._rev
+        token = self._search_source_token
+        stamp = self._ocr_file_stamp
 
-    def _on_ocr_finished(self, ocred_count: int, cancelled: bool, errors: list):
+        def can_apply():
+            if self._ocr_job is not job or token != self._search_source_token or revision != self._rev:
+                return False
+            return not source_path or ocr_file_stamp(source_path) == stamp
+
+        def on_done(count, cancelled, errors):
+            if self._ocr_job is job:
+                self._on_ocr_finished(count, cancelled, errors)
+
+        self._update_status("Enhancing for search…")
+        try:
+            self._ocr_thread, self._ocr_worker = run_ocr_enhance(
+                self, self._doc, on_done, page_nums=page_nums,
+                source_path=source_path, can_apply=can_apply,
+            )
+        except Exception as exc:
+            self._ocr_job = None
+            self._on_ocr_finished(0, False, [(-1, str(exc))])
+
+    def _on_ocr_finished(self, count: int, cancelled: bool, errors: list):
         self._ocr_thread = None
         self._ocr_worker = None
-        if self._ocr_closing:
-            # `_shutdown_ocr` cancelled this pass and is waiting, right now,
-            # for exactly this callback so it can go on to close the
-            # document. That document is going away regardless of what OCR
-            # produced, so there is no canvas or panel left worth refreshing,
-            # and the "Save Now?" prompt below is a modal dialog: showing it
-            # here would freeze the close on a question nobody asked, in the
-            # middle of a close that already answered a bigger one. Nothing
-            # further to do.
-            return
-        # The OCR pass ran on a private copy and the finished file has just
-        # replaced this document's content (see core/ocr_worker.py), so every
-        # cached render is stale and the panel/current page must be redrawn
-        # from the new (now-searchable) page content.
-        self._doc.invalidate_render_cache()
-        self._invalidate_search_source()
-        self._canvas.reload_current_page()
-        self._refresh_panel_thumbnails()
-        self._page_panel.set_current_page(self._current_page)
-
-        if cancelled:
-            self._update_status(f"OCR cancelled: {ocred_count} page(s) enhanced before stopping")
-        elif errors and ocred_count == 0:
-            self._update_status("OCR failed (no pages enhanced)")
-        elif ocred_count == 0:
-            self._update_status("OCR: no pages needed enhancing (already searchable)")
-        else:
-            self._update_status(f"OCR: enhanced {ocred_count} page(s) for search")
-
-        # Surface real failures instead of burying them in the console. The
-        # big one in the field: no Tesseract language data on the machine.
-        if errors and not cancelled:
-            first = errors[0][1]
-            if "tesseract" in first.lower() or "tessdata" in first.lower():
-                detail = ("OCR needs the Tesseract language data, which was not "
-                          "found on this computer.\n\nInstall Tesseract-OCR (UB "
-                          "Mannheim build) or set the TESSDATA_PREFIX environment "
-                          "variable, then try again.")
-            else:
-                detail = f"First error: {first}"
-            QMessageBox.warning(
-                self.window(), "OCR Problem",
-                f"OCR failed on {len(errors)} page(s). {ocred_count} page(s) "
-                f"were enhanced.\n\n{detail}",
-            )
-
-        if ocred_count:
+        self._ocr_job = None
+        if count:
+            self._canvas.clear_text_selection()
+            self._canvas._forget_page_words()
             self._mark_dirty()
-            # In-app verification: per-page text layer check, so the user gets
-            # proof the document is now searchable (plus Ctrl+F to try it).
-            counts = self._doc.text_layer_report()
-            no_text = [i + 1 for i, c in enumerate(counts) if c == 0]
-            if no_text:
-                shown = ", ".join(str(p) for p in no_text[:15])
-                more = "…" if len(no_text) > 15 else ""
-                verify = (f"Text layer check: {len(counts) - len(no_text)} of "
-                          f"{len(counts)} pages searchable. Still no text on "
-                          f"page(s) {shown}{more}.")
-            else:
-                verify = (f"Text layer check: all {len(counts)} pages now carry "
-                          f"searchable text ({sum(counts)} characters total). "
-                          f"Try it with Ctrl+F.")
-            reply = QMessageBox.question(
-                self.window(), "Save Now?",
-                f"Enhanced {ocred_count} page(s) for search.\n\n{verify}\n\nSave now?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                self.save_pdf()
+
+        if cancelled and count:
+            status = f"OCR stopped. Text added to {count} page(s). Save to keep it."
+        elif cancelled:
+            status = "OCR stopped."
+        elif count:
+            status = f"Text added to {count} page(s). Save to keep it."
+        elif errors:
+            status = "OCR could not add text."
+        else:
+            status = "OCR found no additional text on the requested pages."
+        self._update_status(status)
+
+        if errors and not cancelled:
+            page, error = errors[0]
+            prefix = f"Page {page + 1}: " if page >= 0 else ""
+            summary = f"Some pages could not be enhanced. {status}" if count else status
+            QMessageBox.warning(self.window(), "OCR Problem", f"{summary}\n\n{prefix}{error}")
 
     # ------------------------------------------------------------------
     # Text search (Ctrl+F)

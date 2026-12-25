@@ -1547,7 +1547,7 @@ class MainWindow(QMainWindow):
         return result
 
     def enhance_for_search(self):
-        self.view.enhance_for_search()
+        self.view.choose_ocr_scope()
 
     def copy_selection(self):
         self.view.copy_selection()

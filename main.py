@@ -7,6 +7,7 @@ from PySide6.QtGui import QIcon
 from ui.session import restore_on_launch, save_session
 from ui.theme import apply_theme
 from ui.window_registry import WindowRegistry
+from core.ocr_worker import shutdown_ocr_workers
 from core.resources import app_icon_path
 from core.settings import settings
 from core.shell_registration import ensure_registered
@@ -111,6 +112,7 @@ def main():
     # out catches a change made in the final quarter-second.
     # Before the flush below, and the order is the point: the session is
     # written INTO the store, and the flush is what puts the store on disk.
+    app.aboutToQuit.connect(shutdown_ocr_workers)
     app.aboutToQuit.connect(save_session)
     app.aboutToQuit.connect(settings().flush)
 

@@ -604,27 +604,19 @@ class PDFDocument:
         self._structure_changed = False   # brand new document, nothing to compare to
         self._authenticated_as = 0        # a merged document carries no protection
 
+    def worker_snapshot_bytes(self) -> bytes:
+        """Serialize pages for a private OCR or search handle."""
+        if not self.is_encrypted():
+            return self.doc.tobytes()
+        # Serializing a live encrypted handle with the default options can
+        # remove its encryption trailer from the next incremental write.
+        # Only the private working copy may be serialized without encryption.
+        with fitz.open() as snapshot:
+            snapshot.insert_pdf(self.doc)
+            return snapshot.tobytes()
+
     def replace_from_bytes(self, payload: bytes) -> bool:
-        """Swap this document's CONTENT for `payload`, keeping its identity.
-
-        The landing point for work done on a private copy of this document on
-        a background thread: see core/ocr_worker.py, which OCRs its own
-        independent fitz.Document because PyMuPDF documents are not thread
-        safe, and hands the finished file back as bytes for the UI thread to
-        apply here.
-
-        Not `adopt`, and the difference is the whole reason this exists.
-        `adopt` takes over from a genuinely different document, so it drops the
-        path and forces the next save through Save As. This is the SAME
-        document with new page content, so the path stays and the next Ctrl+S
-        writes where it always would have.
-
-        `_render_scale` is deliberately NOT reset either. Page geometry is
-        unchanged by an OCR pass, and the scale is baked into the scene
-        coordinates of every annotation on the document and into the undo
-        stack behind them: see `render_scale` for why changing it under a live
-        document is not a thing that can be done in isolation.
-        """
+        """Replace document content while preserving its path and scene scale."""
         if not payload:
             return False
         try:
@@ -950,7 +942,6 @@ class PDFDocument:
         own `name` is what gets passed, and `target` is only checked to be that
         same file.
 
-        `stream` is the other half and it is the one that bites after OCR.
         `replace_from_bytes` swaps the content for a document opened from bytes
         while KEEPING `self.path`, so `path`, `is_same` and even
         `can_save_incrementally()` all still say yes while PyMuPDF would refuse.
@@ -1345,50 +1336,81 @@ class PDFDocument:
         except Exception:
             return False
 
-    def ocr_page(self, page_num: int, language: str = "eng", dpi: int = 150) -> bool:
-        """Replace this page's content with an OCR'd version carrying an
-        invisible, searchable text layer, via the Tesseract engine compiled
-        into PyMuPDF (no tesseract.exe needed at runtime).
+    def recognize_ocr_page(self, page_num: int, language: str = "eng",
+                           dpi: int = 150) -> list[tuple]:
+        """Return recognized words in unrotated PDF page coordinates.
 
-        Only meant to be called on pages that fail page_has_text() (i.e.
-        scanned/image-only pages). This rasterizes the page, so running it
-        on a page that already has real vector text/graphics would destroy
-        that content, not just add a text layer alongside it.
-
-        Note: fitz.Page.get_textpage_ocr() alone does NOT persist a text
-        layer into the saved file. It only returns an in-memory TextPage
-        for immediate extraction. Producing bytes via Pixmap.pdfocr_tobytes()
-        and splicing that in as the new page is what actually survives
-        doc.save() and a later reopen (verified by testing).
-
-        Dependency note: the OCR ENGINE is embedded in PyMuPDF, but the
-        LANGUAGE DATA is not. _resolve_tessdata() supplies it: a user-set
-        TESSDATA_PREFIX first, then the bundled assets/tessdata (ships in
-        the installer, so OCR works on machines without Tesseract), then
-        PyMuPDF's own hunt for an installed Tesseract-OCR. Only if all
-        three come up empty does this raise RuntimeError("No tessdata
-        specified and Tesseract is not installed"). Callers must surface
-        errors to the user instead of swallowing them.
-
-        Returns True on success; raises on OCR failure so the caller can
-        report the real reason (the old behavior of returning False buried
-        the missing-tessdata error).
+        The raster is input for Tesseract only. Digital words block overlapping
+        OCR words, so a small text header cannot hide the rest of a scanned page.
         """
-        if not self.doc or page_num >= len(self.doc):
+        page = self.doc[page_num]
+        text_page = page.get_textpage(flags=fitz.TEXTFLAGS_WORDS | fitz.TEXT_PRESERVE_IMAGES)
+        native = [fitz.Rect(word[:4]) for word in text_page.extractWORDS()]
+        if native and not text_page.extractIMGINFO():
+            return []
+        del text_page
+
+        # Limit OCR's transient RGB raster even on large-format drawings.
+        max_pixels = 16_000_000
+        area = page.rect.get_area()
+        if area <= 0:
+            return []
+        dpi = max(1, min(dpi, int(72 * (max_pixels / area) ** 0.5)))
+        scale = dpi / 72
+        matrix = page.derotation_matrix * fitz.Matrix(scale, scale)
+        pix = page.get_pixmap(matrix=matrix, annots=False)
+        pix.set_dpi(dpi, dpi)
+        origin_x, origin_y = pix.x / scale, pix.y / scale
+        ocr = pix.pdfocr_tobytes(compress=True, language=language,
+                                 tessdata=_resolve_tessdata())
+        del pix
+        with fitz.open("pdf", ocr) as recognized:
+            words = recognized[0].get_text("words")
+
+        # Index native text by vertical bands so a dense mixed page does not
+        # compare each recognized word to every native word on the page.
+        band_height = 32
+        native_by_band: dict[int, list] = {}
+        for box in native:
+            for band in range(int(box.y0 // band_height), int(box.y1 // band_height) + 1):
+                native_by_band.setdefault(band, []).append(box)
+
+        result = []
+        for x0, y0, x1, y1, text, *_ in words:
+            box = fitz.Rect(x0 + origin_x, y0 + origin_y, x1 + origin_x, y1 + origin_y)
+            area = box.get_area()
+            bands = range(int(box.y0 // band_height), int(box.y1 // band_height) + 1)
+            if area and not any((box & other).get_area() >= area * 0.5
+                                for band in bands for other in native_by_band.get(band, ())):
+                result.append((*box, text))
+        return result
+
+    def add_ocr_text(self, page_num: int, words: list[tuple]) -> bool:
+        """Append invisible, selectable words without replacing the page."""
+        if not words:
             return False
         page = self.doc[page_num]
-        pix = page.get_pixmap(dpi=dpi)
-        ocr_bytes = pix.pdfocr_tobytes(compress=True, language=language,
-                                       tessdata=_resolve_tessdata())
-        ocr_src = fitz.open("pdf", ocr_bytes)
-        try:
-            # Insert the OCR'd replacement right after the original, then
-            # drop the original, which keeps this page's position in the
-            # document unchanged.
-            self.doc.insert_pdf(ocr_src, from_page=0, to_page=0, start_at=page_num + 1)
-        finally:
-            ocr_src.close()
-        self.doc.delete_page(page_num)
+        shape = page.new_shape()
+        latin = fitz.Font("helv")
+        unicode_font = None
+        for x0, y0, x1, y1, text in words:
+            font, name = latin, "helv"
+            if any(ord(char) > 255 for char in text):
+                if unicode_font is None:
+                    unicode_font = fitz.Font("cjk")
+                    page.insert_font(fontname="RapidOcrUnicode", fontbuffer=unicode_font.buffer)
+                font, name = unicode_font, "RapidOcrUnicode"
+            size = (y1 - y0) / (font.ascender - font.descender)
+            width = font.text_length(text, fontsize=size)
+            if not width:
+                continue
+            baseline = fitz.Point(x0, y0 + size * font.ascender)
+            stretch = fitz.Matrix((x1 - x0) / width, 1)
+            shape.insert_text(baseline, text, fontsize=size, fontname=name,
+                              render_mode=3, morph=(baseline, stretch))
+        if not shape.text_cont:
+            return False
+        shape.commit()
         self.invalidate_render_page(page_num)
         return True
 

@@ -1,233 +1,158 @@
-"""Background OCR worker for the "Enhance for Search…" feature.
+"""On-demand OCR. The worker owns a separate PDF and sends back text positions.
 
-Runs PDFDocument.ocr_page() for every page that lacks a text layer, on a
-QThread so the UI never blocks. Only pages that page_has_text() reports as
-empty are touched, so a document that's already fully searchable finishes
-near instantly with nothing to do.
-
-Threading model (the part that bit us in v1.1.0): signals from the worker
-must land in slots of a QObject that LIVES ON THE UI THREAD. Connecting a
-cross-thread signal to a plain Python closure does not queue to the main
-thread, not even with an explicit QueuedConnection. PySide6 has no receiver
-QObject to resolve a thread from, so the closure executes on the emitting
-(worker) thread. That meant:
-  - dialog.setValue()/setLabelText() ran on the worker thread (GUI calls off
-    the GUI thread, which crashes or misbehaves depending on the machine),
-  - QTimer.singleShot(0, dialog.close) scheduled its timer on the WORKER
-    thread's event loop, and the very next line (thread.quit()) stopped that
-    loop, so the timer never fired and the progress dialog never closed.
-    That is the "stuck at page N of N" hang seen in the field.
-_OcrUiController below is a real QObject parented to the UI; its slots are
-therefore delivered on the UI thread via Qt's normal auto-queued mechanism.
-
-THE SECOND THING THAT BIT US, AND IT WAS WORSE. Getting the signals right
-still left the worker DRIVING THE LIVE fitz.Document. `ocr_page` does
-`insert_pdf` and then `delete_page` on it, and `page_has_text`/`page_count`
-read it, all on the worker thread, while the UI thread went on rendering the
-very same document into the canvas and the panel thumbnails. PyMuPDF documents
-are not thread safe: there is no lock inside MuPDF covering this, and two
-threads in one document's page tree is a segfault waiting for the right
-interleaving. It is a different failure from the signal bug above, it does not
-announce itself, and no amount of correct signalling fixes it.
-
-SO THE WORKER OWNS ITS OWN DOCUMENT. `run_ocr_enhance` serialises the live
-document to bytes on the UI thread before the thread starts; the worker opens
-those bytes as an INDEPENDENT fitz.Document, OCRs that, and hands the finished
-file back as bytes. Nothing the worker touches is reachable from the UI
-thread, so there is no sharing left to get wrong. The UI thread applies the
-result in one step, `PDFDocument.replace_from_bytes`, after the thread is done.
-
-The alternative was to keep one document and marshal every mutation onto the
-UI thread with blocking queued signals. That was rejected: `ocr_page`
-rasterises a page and runs Tesseract over it, so marshalling it would put the
-slow part back on the UI thread and reintroduce exactly the freeze this
-QThread exists to prevent. The price of the choice made instead is that the
-document is briefly in memory twice, and that the bytes are produced up front
-on the UI thread; both are small next to a per-page OCR pass.
+MuPDF objects stay in their owning thread. The UI adds the resulting invisible
+text to the same open PDF only while its source is still current.
 """
 
+import os
+from threading import Event
+
+import fitz
+
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtWidgets import QProgressDialog
+
+
+# A tab can close during the native OCR call. Keep detached workers alive until
+# Qt has quit the thread, even if the tab and its result receiver are gone.
+_running_ocr = {}
+
+
+def ocr_file_stamp(path):
+    """Identify the on-disk revision before handing it to a worker."""
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 class OCRWorker(QObject):
-    """Runs on a QThread, over ITS OWN COPY of the document.
-
-    Constructed from the source PDF as BYTES rather than from the live
-    PDFDocument, which is the whole point: there is no object in here that the
-    UI thread also holds. Talks back to the UI thread only via signals.
-    """
-
-    # (page_index_0_based, pages_total), emitted when a page STARTS being
-    # checked/OCR'd, so the dialog shows the page currently in progress.
-    progress = Signal(int, int)
-    # Emitted once, at the end: the count of pages actually OCR'd, and the
-    # finished PDF as bytes (None when nothing changed, so the UI thread can
-    # skip replacing the document at all).
-    finished = Signal(int, object)
-    # Emitted if OCR failed on a specific page (non-fatal, the worker keeps
-    # going with the remaining pages). Carries the error text so the UI can
-    # surface a real reason (e.g. Tesseract language data missing).
+    progress = Signal(int, int, int)  # completed, total, original page number
+    finished = Signal(object)
     page_error = Signal(int, str)
 
-    def __init__(self, source_bytes: bytes, language: str = "eng", dpi: int = 150):
+    def __init__(self, source_bytes: bytes | str, language: str = "eng",
+                 dpi: int = 150, page_nums: tuple[int, ...] | None = None):
         super().__init__()
-        self._source_bytes = source_bytes
+        self._source = source_bytes
         self._language = language
         self._dpi = dpi
-        self._cancelled = False
+        self._page_nums = page_nums
+        self._cancelled = Event()
 
     def cancel(self):
-        """Thread-safe-enough for a plain bool flag: worst case one extra
-        page finishes OCR-ing after Cancel is clicked, which is fine."""
-        self._cancelled = True
+        self._cancelled.set()
 
+    @Slot()
     def run(self):
-        """OCR a PRIVATE copy of the document and return it as bytes.
-
-        Every fitz call below is against `private`, which was opened on this
-        thread from bytes and is closed on this thread before returning. The
-        live document the user is looking at is never touched from here.
-
-        The PDFDocument wrapper is reused rather than reimplemented so that
-        `page_has_text` and `ocr_page` stay in one place; `adopt` is the
-        documented way to hand it an in-memory fitz document.
-        """
-        import fitz
-
         from core.pdf_document import PDFDocument
 
-        ocred = 0
-        payload = None
+        result = []
         private = PDFDocument()
         try:
-            private.adopt(fitz.open("pdf", self._source_bytes))
-            total = private.page_count()
-            for page_num in range(total):
-                if self._cancelled:
+            source, self._source = self._source, None
+            if self._cancelled.is_set():
+                return
+            if isinstance(source, str):
+                private.adopt(fitz.open(source))
+            else:
+                private.adopt(fitz.open("pdf", source))
+            del source
+            pages = (range(private.page_count()) if self._page_nums is None
+                     else self._page_nums)
+            for i, page_num in enumerate(pages):
+                if self._cancelled.is_set():
                     break
-                self.progress.emit(page_num, total)
-                if not private.page_has_text(page_num):
-                    try:
-                        if private.ocr_page(page_num, language=self._language,
-                                            dpi=self._dpi):
-                            ocred += 1
-                    except Exception as e:
-                        self.page_error.emit(page_num, str(e))
-            if ocred and private.doc is not None:
-                # Cancelling still returns the pages that were finished, which
-                # is the behaviour the old in-place worker had.
-                payload = private.doc.tobytes()
-        except Exception as e:                   # pragma: no cover - defensive
-            # A failure opening or serialising the private copy must not take
-            # the thread down without the UI ever hearing about it.
-            self.page_error.emit(0, str(e))
+                self.progress.emit(i, len(pages), page_num)
+                try:
+                    words = private.recognize_ocr_page(
+                        page_num, language=self._language, dpi=self._dpi)
+                    if words:
+                        result.append((page_num, words))
+                except Exception as e:
+                    self.page_error.emit(page_num, str(e))
+        except Exception as e:
+            self.page_error.emit(-1, str(e))
         finally:
-            private.close()
-        self.finished.emit(ocred, payload)
+            try:
+                private.close()
+            finally:
+                self.finished.emit(result)
 
 
 class _OcrUiController(QObject):
-    """Lives on the UI thread; every slot below is delivered there because
-    cross-thread signal connections to a QObject's methods auto-queue."""
-
-    def __init__(self, dialog, worker, thread, on_done, doc, parent=None):
+    def __init__(self, dialog, worker, on_done, doc, can_apply, parent):
         super().__init__(parent)
         self._dialog = dialog
         self._worker = worker
-        self._thread = thread
         self._on_done = on_done
-        self._doc = doc           # the LIVE document, only ever touched here
-        self._payload = None      # the worker's finished PDF, as bytes
-        self._ocred = 0
+        self._doc = doc
+        self._original = doc.doc
+        self._can_apply = can_apply
         self._cancelled = False
-        self._finishing = False   # guards the canceled-on-close feedback loop
-        self._errors: list[tuple[int, str]] = []
+        self._finishing = False
+        self._errors = []
 
-    @Slot(int, int)
-    def on_progress(self, page_num: int, total: int):
-        self._dialog.setMaximum(max(total, 1))
-        self._dialog.setValue(page_num)
-        self._dialog.setLabelText(f"Checking page {page_num + 1} of {total}…")
+    @Slot(int, int, int)
+    def on_progress(self, done: int, total: int, page_num: int):
+        if self._cancelled or self._finishing:
+            return
+        self._dialog.setLabelText(f"Checking page {page_num + 1} ({done + 1} of {total})…")
+        self._dialog.setValue(done)
 
     @Slot(int, str)
     def on_page_error(self, page_num: int, message: str):
         self._errors.append((page_num, message))
-        print(f"OCR error on page {page_num + 1}: {message}")
 
     @Slot()
     def on_cancel(self):
-        # QProgressDialog.closeEvent() emits canceled() as part of any close,
-        # including the programmatic close below. Without this guard a normal
-        # completion would be misreported as user-cancelled.
         if self._finishing:
             return
         self._cancelled = True
         self._worker.cancel()
-        self._dialog.setLabelText("Cancelling…")
 
-    @Slot(int, object)
-    def on_worker_finished(self, ocred_count: int, payload):
-        self._ocred = ocred_count
-        self._payload = payload
+    @Slot(object)
+    def on_worker_finished(self, result):
         self._finishing = True
+        count = 0
+        if self._doc.doc is self._original and self._can_apply():
+            for page_num, words in result:
+                try:
+                    if self._doc.add_ocr_text(page_num, words):
+                        count += 1
+                except Exception as e:
+                    self._errors.append((page_num, str(e)))
+        elif result:
+            self._errors.append((-1, "The PDF changed during OCR. Run OCR again on the current version."))
+        cancelled = self._cancelled
         self._dialog.close()
-        self._thread.quit()
-
-    @Slot()
-    def on_thread_finished(self):
-        """The one place the OCR result lands on the live document.
-
-        This runs on the UI thread, AFTER the worker thread has finished, so
-        the private document the bytes came from is closed and there is no
-        moment when two threads are in one fitz document. `replace_from_bytes`
-        keeps the path, so the next save still writes where it always would.
-
-        `self._doc.doc is None` means the document was closed while this ran.
-        `ui/document_view.py`'s `_shutdown_ocr` cancels and waits for this
-        thread before it lets a close touch the document, precisely so that
-        cannot happen; this check is the backstop for whatever path does not
-        go through it. Applying the payload here regardless would silently
-        resurrect a document the user already closed.
-        """
         self._dialog.deleteLater()
-        applied = self._ocred
-        if self._payload is not None:
-            if self._doc.doc is None:
-                applied = 0
-            elif not self._doc.replace_from_bytes(self._payload):
-                self._errors.append(
-                    (0, self._doc.last_open_error or
-                     "The OCR result could not be applied to the document."))
-                applied = 0
-        self._payload = None
-        self._on_done(applied, self._cancelled, list(self._errors))
+        self.deleteLater()
+        self._on_done(count, cancelled, self._errors)
 
 
-def run_ocr_enhance(parent_widget, doc, on_done):
-    """Kick off the OCR pass on a background thread with a modal progress
-    dialog. `on_done(ocred_count, cancelled, errors)` is called on the UI
-    thread once the worker finishes or is cancelled; `errors` is a list of
-    (page_num, message) for pages whose OCR failed.
+def shutdown_ocr_workers():
+    """Join the remaining detached OCR jobs before Qt exits."""
+    jobs = list(_running_ocr.values())
+    for _, worker in jobs:
+        worker.cancel()
+    for thread, _ in jobs:
+        thread.wait()
 
-    Returns (thread, worker); the caller holds references so neither is
-    garbage-collected mid-run.
 
-    The document is serialised HERE, on the UI thread, and only the bytes
-    cross into the worker. See the module docstring: the worker never sees the
-    live fitz document, because PyMuPDF documents are not thread safe and the
-    UI thread carries on rendering this one while OCR runs.
-    """
-    from PySide6.QtWidgets import QProgressDialog
-
-    source_bytes = doc.doc.tobytes() if doc.doc is not None else b""
-
-    thread = QThread(parent_widget)
-    worker = OCRWorker(source_bytes)
+def run_ocr_enhance(parent_widget, doc, on_done, *, page_nums=None,
+                    source_path=None, can_apply=None):
+    """Start a private OCR job. Return the thread and its cancellation handle."""
+    source = source_path if source_path else doc.worker_snapshot_bytes()
+    thread = QThread()
+    worker = OCRWorker(source, page_nums=page_nums)
     worker.moveToThread(thread)
 
-    dialog = QProgressDialog(
-        "Scanning pages for OCR…", "Cancel", 0, max(doc.page_count(), 1), parent_widget
-    )
+    total = doc.page_count() if page_nums is None else len(page_nums)
+    dialog = QProgressDialog("Preparing OCR…", "Cancel", 0, max(total, 1), parent_widget)
     dialog.setWindowTitle("Enhance for Search (OCR)")
     dialog.setWindowModality(Qt.WindowModality.WindowModal)
     dialog.setMinimumDuration(0)
@@ -235,19 +160,20 @@ def run_ocr_enhance(parent_widget, doc, on_done):
     dialog.setAutoReset(False)
     dialog.setValue(0)
 
-    controller = _OcrUiController(dialog, worker, thread, on_done, doc,
-                                  parent=parent_widget)
-
-    # worker signals fire on the worker thread; the controller is a QObject on
-    # the UI thread, so Qt's AutoConnection queues these to the UI thread.
+    controller = _OcrUiController(dialog, worker, on_done, doc,
+                                  can_apply or (lambda: True), parent_widget)
     thread.started.connect(worker.run)
     worker.progress.connect(controller.on_progress)
     worker.page_error.connect(controller.on_page_error)
     worker.finished.connect(controller.on_worker_finished)
-    thread.finished.connect(controller.on_thread_finished)
+    worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
     thread.finished.connect(worker.deleteLater)
+    thread.finished.connect(thread.deleteLater)
     dialog.canceled.connect(controller.on_cancel)
 
-    thread.start()
+    job_id = id(thread)
+    _running_ocr[job_id] = (thread, worker)
+    thread.destroyed.connect(lambda: _running_ocr.pop(job_id, None))
     dialog.show()
+    thread.start()
     return thread, worker
