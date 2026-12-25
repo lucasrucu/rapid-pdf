@@ -96,9 +96,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; The whole PyInstaller onedir folder. The wildcard + recursesubdirs pulls every
-; DLL, Qt plugin, and bundled asset. That includes assets\tessdata\
-; eng.traineddata (the OCR language data; PyMuPDF embeds the engine, this
-; file is the only OCR dependency that must ship).
+; DLL, Qt plugin, and bundled asset. That includes both OCR language models
+; under assets\tessdata. PyMuPDF embeds the OCR engine.
 Source: "dist\rapid-pdf\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; The .pdf FILE icon, copied to the app root on purpose. PyInstaller buries
 ; bundled data under {app}\_internal\assets\, and the shell holds DefaultIcon

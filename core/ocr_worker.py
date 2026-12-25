@@ -5,6 +5,7 @@ text to the same open PDF only while its source is still current.
 """
 
 import os
+from dataclasses import dataclass
 from threading import Event
 
 import fitz
@@ -29,10 +30,42 @@ def ocr_file_stamp(path):
     return path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+OCR_LANGUAGES = {
+    "eng": "English",
+    "spa": "Spanish",
+    "eng+spa": "English and Spanish",
+}
+
+
+@dataclass(frozen=True)
+class OcrScan:
+    words: list
+    skipped: int
+    errors: list
+    cancelled: bool
+
+
+@dataclass(frozen=True)
+class OcrResult:
+    requested: int
+    enhanced: int = 0
+    skipped: int = 0
+    errors: tuple = ()
+    cancelled: bool = False
+    stale: bool = False
+
+    @property
+    def failed_pages(self) -> tuple[int, ...]:
+        return tuple(page for page, _ in self.errors if page >= 0)
+
+    @property
+    def unchecked(self) -> int:
+        return self.requested - self.enhanced - self.skipped - len(self.failed_pages)
+
+
 class OCRWorker(QObject):
     progress = Signal(int, int, int)  # completed, total, original page number
     finished = Signal(object)
-    page_error = Signal(int, str)
 
     def __init__(self, source_bytes: bytes | str, language: str = "eng",
                  dpi: int = 150, page_nums: tuple[int, ...] | None = None):
@@ -48,9 +81,11 @@ class OCRWorker(QObject):
 
     @Slot()
     def run(self):
-        from core.pdf_document import PDFDocument
+        from core.pdf_document import OcrLanguageDataError, PDFDocument
 
-        result = []
+        recognized = []
+        skipped = 0
+        errors = []
         private = PDFDocument()
         try:
             source, self._source = self._source, None
@@ -71,20 +106,25 @@ class OCRWorker(QObject):
                     words = private.recognize_ocr_page(
                         page_num, language=self._language, dpi=self._dpi)
                     if words:
-                        result.append((page_num, words))
+                        recognized.append((page_num, words))
+                    else:
+                        skipped += 1
+                except OcrLanguageDataError:
+                    raise
                 except Exception as e:
-                    self.page_error.emit(page_num, str(e))
+                    errors.append((page_num, str(e)))
         except Exception as e:
-            self.page_error.emit(-1, str(e))
+            errors.append((-1, str(e)))
         finally:
             try:
                 private.close()
             finally:
-                self.finished.emit(result)
+                self.finished.emit(OcrScan(recognized, skipped, errors,
+                                           self._cancelled.is_set()))
 
 
 class _OcrUiController(QObject):
-    def __init__(self, dialog, worker, on_done, doc, can_apply, parent):
+    def __init__(self, dialog, worker, on_done, doc, can_apply, total, parent):
         super().__init__(parent)
         self._dialog = dialog
         self._worker = worker
@@ -92,9 +132,9 @@ class _OcrUiController(QObject):
         self._doc = doc
         self._original = doc.doc
         self._can_apply = can_apply
+        self._total = total
         self._cancelled = False
         self._finishing = False
-        self._errors = []
 
     @Slot(int, int, int)
     def on_progress(self, done: int, total: int, page_num: int):
@@ -102,10 +142,6 @@ class _OcrUiController(QObject):
             return
         self._dialog.setLabelText(f"Checking page {page_num + 1} ({done + 1} of {total})…")
         self._dialog.setValue(done)
-
-    @Slot(int, str)
-    def on_page_error(self, page_num: int, message: str):
-        self._errors.append((page_num, message))
 
     @Slot()
     def on_cancel(self):
@@ -115,23 +151,27 @@ class _OcrUiController(QObject):
         self._worker.cancel()
 
     @Slot(object)
-    def on_worker_finished(self, result):
+    def on_worker_finished(self, scan: OcrScan):
         self._finishing = True
-        count = 0
-        if self._doc.doc is self._original and self._can_apply():
-            for page_num, words in result:
+        cancelled = self._cancelled or scan.cancelled
+        if self._doc.doc is not self._original or not self._can_apply():
+            result = OcrResult(self._total, cancelled=cancelled, stale=True)
+        else:
+            enhanced, skipped = 0, scan.skipped
+            errors = list(scan.errors)
+            for page_num, words in scan.words:
                 try:
                     if self._doc.add_ocr_text(page_num, words):
-                        count += 1
-                except Exception as e:
-                    self._errors.append((page_num, str(e)))
-        elif result:
-            self._errors.append((-1, "The PDF changed during OCR. Run OCR again on the current version."))
-        cancelled = self._cancelled
+                        enhanced += 1
+                    else:
+                        skipped += 1
+                except Exception as error:
+                    errors.append((page_num, str(error)))
+            result = OcrResult(self._total, enhanced, skipped, tuple(errors), cancelled)
         self._dialog.close()
         self._dialog.deleteLater()
         self.deleteLater()
-        self._on_done(count, cancelled, self._errors)
+        self._on_done(result)
 
 
 def shutdown_ocr_workers():
@@ -144,16 +184,16 @@ def shutdown_ocr_workers():
 
 
 def run_ocr_enhance(parent_widget, doc, on_done, *, page_nums=None,
-                    source_path=None, can_apply=None):
+                    language="eng", source_path=None, can_apply=None):
     """Start a private OCR job. Return the thread and its cancellation handle."""
     source = source_path if source_path else doc.worker_snapshot_bytes()
     thread = QThread()
-    worker = OCRWorker(source, page_nums=page_nums)
+    worker = OCRWorker(source, language=language, page_nums=page_nums)
     worker.moveToThread(thread)
 
     total = doc.page_count() if page_nums is None else len(page_nums)
     dialog = QProgressDialog("Preparing OCR…", "Cancel", 0, max(total, 1), parent_widget)
-    dialog.setWindowTitle("Enhance for Search (OCR)")
+    dialog.setWindowTitle(f"OCR · {OCR_LANGUAGES.get(language, language)}")
     dialog.setWindowModality(Qt.WindowModality.WindowModal)
     dialog.setMinimumDuration(0)
     dialog.setAutoClose(False)
@@ -161,10 +201,9 @@ def run_ocr_enhance(parent_widget, doc, on_done, *, page_nums=None,
     dialog.setValue(0)
 
     controller = _OcrUiController(dialog, worker, on_done, doc,
-                                  can_apply or (lambda: True), parent_widget)
+                                  can_apply or (lambda: True), total, parent_widget)
     thread.started.connect(worker.run)
     worker.progress.connect(controller.on_progress)
-    worker.page_error.connect(controller.on_page_error)
     worker.finished.connect(controller.on_worker_finished)
     worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
     thread.finished.connect(worker.deleteLater)

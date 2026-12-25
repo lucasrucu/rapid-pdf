@@ -15,16 +15,27 @@ from core.resources import bundled_tessdata_dir
 from core.settings import settings
 
 
-def _resolve_tessdata() -> str | None:
-    """Language data folder for the OCR engine embedded in PyMuPDF.
+class OcrLanguageDataError(RuntimeError):
+    """A requested Tesseract model is unavailable."""
 
-    Precedence: an explicit TESSDATA_PREFIX (the user knows best, e.g. for
-    extra languages) > the bundled assets/tessdata folder (ships with the
-    app, so OCR works on machines with no Tesseract install) > None, which
-    lets PyMuPDF hunt for an installed Tesseract-OCR like before."""
-    if os.environ.get("TESSDATA_PREFIX"):
-        return None   # pdfocr_tobytes reads the env var itself
-    return bundled_tessdata_dir()
+
+def _resolve_tessdata(language: str) -> str:
+    """Resolve and check every model so bilingual OCR cannot silently fall back."""
+    override = os.environ.get("TESSDATA_PREFIX")
+    try:
+        folder = fitz.get_tessdata(override or bundled_tessdata_dir())
+    except RuntimeError as error:
+        raise OcrLanguageDataError(
+            "OCR language data is unavailable. Reinstall RapidPDF to restore it."
+        ) from error
+    missing = [code for code in language.split("+")
+               if not os.path.isfile(os.path.join(folder, f"{code}.traineddata"))]
+    if missing:
+        names = ", ".join(f"{code}.traineddata" for code in missing)
+        repair = ("Replace the missing data or unset TESSDATA_PREFIX to use RapidPDF's bundled models."
+                  if override else "Reinstall RapidPDF to restore the bundled models.")
+        raise OcrLanguageDataError(f"Missing OCR language data ({names}). {repair}")
+    return folder
 
 
 RAPID_PDF_TAG = "rapid-pdf"
@@ -1392,11 +1403,12 @@ class PDFDocument:
         dpi = max(1, min(dpi, int(72 * (max_pixels / area) ** 0.5)))
         scale = dpi / 72
         matrix = page.derotation_matrix * fitz.Matrix(scale, scale)
+        tessdata = _resolve_tessdata(language)
         pix = page.get_pixmap(matrix=matrix, annots=False)
         pix.set_dpi(dpi, dpi)
         origin_x, origin_y = pix.x / scale, pix.y / scale
         ocr = pix.pdfocr_tobytes(compress=True, language=language,
-                                 tessdata=_resolve_tessdata())
+                                 tessdata=tessdata)
         del pix
         with fitz.open("pdf", ocr) as recognized:
             words = recognized[0].get_text("words")

@@ -141,17 +141,15 @@ upstream projects' own.
 
 
 --------------------------------------------------------------------------------
-Tesseract language data: eng.traineddata
+Tesseract language data: English and Spanish
 --------------------------------------------------------------------------------
 Licence: Apache-2.0
-https://github.com/tesseract-ocr/tessdata_fast
+https://github.com/tesseract-ocr/tessdata_fast/releases/tag/4.1.0
 
-Verified from assets/tessdata/README.txt, which records the source repository,
-the Apache-2.0 terms and the SHA256 of the exact file that ships
-(7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2). The file is
-the English fast variant, roughly 4 MB, and it is what makes "Enhance for
-Search (OCR)" work on a machine with no Tesseract installation of its own.
-
+RapidPDF redistributes the unmodified English and Spanish fast models from
+tessdata_fast 4.1.0. The asset README in assets/tessdata records the verified
+SHA-256 for each model. A verbatim copy of the upstream licence ships next to
+them as assets/tessdata/LICENSE-APACHE-2.0.txt.
 
 --------------------------------------------------------------------------------
 pywinstyles 1.8

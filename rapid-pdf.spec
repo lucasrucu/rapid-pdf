@@ -46,11 +46,9 @@ documented in docs/build.md under "Reducing antivirus false positives".
 
 from PyInstaller.utils.hooks import collect_data_files
 
-# assets/ includes assets/tessdata/eng.traineddata (~4 MB, tessdata_fast,
-# Apache-2.0): the Tesseract language data the OCR feature needs at runtime.
-# PyMuPDF embeds the OCR engine itself, so this file is the ONLY OCR
-# dependency that has to ship; without it, OCR only works on machines that
-# happen to have Tesseract-OCR installed. See assets/tessdata/README.txt.
+# assets/tessdata ships the English and Spanish tessdata_fast models and
+# their Apache-2.0 licence for OCR on machines without Tesseract installed.
+# PyMuPDF embeds the engine. See assets/tessdata/README.txt for provenance.
 datas = [("assets", "assets")]
 datas += collect_data_files("qtawesome")  # bundle the icon-font files
 

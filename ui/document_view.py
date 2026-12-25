@@ -91,13 +91,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.ocr_worker import ocr_file_stamp, run_ocr_enhance
+from core.ocr_worker import OcrResult, ocr_file_stamp, run_ocr_enhance
 from core.page_ops import is_permutation
 from core.pdf_document import PDFDocument
 from core.settings import dialog_start_dir, remember_dialog_dir
 from ui.canvas import PDFCanvas
 from ui.combine_dialog import CombineDialog
 from ui.navigation import BookmarkOutline, NavigationHistory
+from ui.ocr_dialog import OcrOptionsDialog
 from ui.organizer import PageOrganizer
 from ui.page_commands import (
     DeletePagesCommand, InsertPagesCommand, ReorderPagesCommand,
@@ -1361,34 +1362,20 @@ class DocumentView(QWidget):
         self._update_status()
 
     def choose_ocr_scope(self):
-        """Choose which pages to check from the File menu or Find."""
+        """Choose pages and language from the File menu or Find."""
         if not self._doc.is_open():
             QMessageBox.warning(self.window(), "No PDF", "Open a PDF first.")
             return
-        dialog = QMessageBox(self.window())
-        dialog.setWindowTitle("Enhance for Search")
-        dialog.setText("Which pages should RapidPDF make searchable?")
-        dialog.setInformativeText("OCR adds a text layer and preserves the original page appearance.")
-        current = dialog.addButton("Current page", QMessageBox.ButtonRole.ActionRole)
+        if self._ocr_thread is not None:
+            self._update_status("OCR is already running for this PDF.")
+            return
         selection = sorted(set(self.selected_page_rows()))
-        selected = None
-        if selection and selection != [self._current_page]:
-            label = ("Selected page" if len(selection) == 1
-                     else f"Selected pages ({len(selection)})")
-            selected = dialog.addButton(label, QMessageBox.ButtonRole.ActionRole)
-        entire = dialog.addButton("Entire PDF", QMessageBox.ButtonRole.ActionRole)
-        dialog.addButton(QMessageBox.StandardButton.Cancel)
-        dialog.setDefaultButton(current)
-        dialog.exec()
-        choice = dialog.clickedButton()
-        if choice == current:
-            self.enhance_for_search([self._current_page])
-        elif selected is not None and choice == selected:
-            self.enhance_for_search(selection)
-        elif choice == entire:
-            self.enhance_for_search()
+        dialog = OcrOptionsDialog(self._current_page, selection, self.window())
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self.enhance_for_search(dialog.pages.currentData(),
+                                    language=dialog.languages.currentData())
 
-    def enhance_for_search(self, page_nums=None):
+    def enhance_for_search(self, page_nums=None, *, language="eng"):
         if not self._doc.is_open():
             QMessageBox.warning(self.window(), "No PDF", "Open a PDF first.")
             return
@@ -1417,46 +1404,73 @@ class DocumentView(QWidget):
                 return False
             return not source_path or ocr_file_stamp(source_path) == stamp
 
-        def on_done(count, cancelled, errors):
+        def on_done(result):
             if self._ocr_job is job:
-                self._on_ocr_finished(count, cancelled, errors)
+                self._on_ocr_finished(result, language)
 
         self._update_status("Enhancing for search…")
         try:
             self._ocr_thread, self._ocr_worker = run_ocr_enhance(
-                self, self._doc, on_done, page_nums=page_nums,
+                self, self._doc, on_done, page_nums=page_nums, language=language,
                 source_path=source_path, can_apply=can_apply,
             )
         except Exception as exc:
-            self._ocr_job = None
-            self._on_ocr_finished(0, False, [(-1, str(exc))])
+            total = self.page_count() if page_nums is None else len(page_nums)
+            self._on_ocr_finished(OcrResult(total, errors=((-1, str(exc)),)), language)
 
-    def _on_ocr_finished(self, count: int, cancelled: bool, errors: list):
+    def _on_ocr_finished(self, result: OcrResult, language: str):
         self._ocr_thread = None
         self._ocr_worker = None
         self._ocr_job = None
-        if count:
+        if result.stale:
+            message = "The PDF changed during OCR. Run OCR again on the current version."
+            self._update_status(message)
+            if not result.cancelled:
+                QMessageBox.warning(self.window(), "OCR Result Discarded", message)
+            return
+        if result.enhanced:
             self._canvas.clear_text_selection()
             self._canvas._forget_page_words()
             self._mark_dirty()
 
-        if cancelled and count:
-            status = f"OCR stopped. Text added to {count} page(s). Save to keep it."
-        elif cancelled:
-            status = "OCR stopped."
-        elif count:
-            status = f"Text added to {count} page(s). Save to keep it."
-        elif errors:
-            status = "OCR could not add text."
-        else:
-            status = "OCR found no additional text on the requested pages."
+        status = (f"OCR · {result.enhanced} enhanced · {result.skipped} skipped · "
+                  f"{len(result.failed_pages)} failed")
+        if result.unchecked:
+            status += f" · {result.unchecked} unchecked"
+        if result.cancelled:
+            status += " (stopped)"
+        if result.enhanced:
+            status += " · Save to keep the text"
         self._update_status(status)
 
-        if errors and not cancelled:
-            page, error = errors[0]
-            prefix = f"Page {page + 1}: " if page >= 0 else ""
-            summary = f"Some pages could not be enhanced. {status}" if count else status
-            QMessageBox.warning(self.window(), "OCR Problem", f"{summary}\n\n{prefix}{error}")
+        if result.errors and not result.cancelled:
+            self._show_ocr_failures(result, language, status)
+
+    def _show_ocr_failures(self, result: OcrResult, language: str, status: str):
+        # Capture the revision after applying any successful pages. A retry may
+        # only target the failed page numbers while they still mean the same thing.
+        doc = self._doc.doc
+        token, revision = self._search_source_token, self._rev
+        dialog = QMessageBox(self.window())
+        dialog.setWindowTitle("OCR Results")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(status)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        report = [f"Page {page + 1} — {error}" if page >= 0 else error
+                  for page, error in result.errors]
+        dialog.setInformativeText(report[0])
+        if len(report) > 1:
+            dialog.setDetailedText("\n".join(report))
+
+        retry = None
+        if result.failed_pages:
+            retry = dialog.addButton("Retry failed pages", QMessageBox.ButtonRole.ActionRole)
+        close = dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.setDefaultButton(close)
+        dialog.exec()
+        if (retry is not None and dialog.clickedButton() == retry and self._doc.doc is doc
+                and token == self._search_source_token and revision == self._rev):
+            self.enhance_for_search(result.failed_pages, language=language)
 
     # ------------------------------------------------------------------
     # Text search (Ctrl+F)
