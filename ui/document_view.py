@@ -833,6 +833,7 @@ class DocumentView(QWidget):
         view owns the current job. Revoke that ownership before releasing the
         live PDF.
         """
+        self._canvas.release_page_detail()
         self._shutdown_ocr()
         if self._searcher is not None:
             self._searcher.shutdown()
@@ -909,6 +910,7 @@ class DocumentView(QWidget):
                     self._doc.last_open_error or f"Could not open:\n{path}")
                 return False
         self._ocr_file_stamp = ocr_stamp
+        self._doc.detail_file_stamp = (os.path.abspath(ocr_stamp[0]), *ocr_stamp[1:]) if ocr_stamp else None
         self._reset_revisions()       # freshly opened, in sync with disk
         self._canvas.set_document(self._doc)
         self._current_page = 0

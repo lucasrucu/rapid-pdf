@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from PySide6.QtGui import QPixmap, QImage
 
+from core.page_detail_worker import file_stamp
 from core.render_scale import AUTO, choose_render_scale
 from core.resources import bundled_tessdata_dir
 from core.settings import settings
@@ -479,6 +480,8 @@ def source_is_readable(source) -> bool:
 class PDFDocument:
     def __init__(self):
         self.doc: fitz.Document | None = None
+        self._render_revision = 0
+        self.detail_file_stamp = None
         self.path: str | None = None
         # Why the last save() returned False, in words fit to show a user, or
         # None. Set on every failure and cleared at the top of every save, so
@@ -580,13 +583,19 @@ class PDFDocument:
                 _remove_cached_render(*next(iter(_render_cache_lru)))
         return pix
 
+    @property
+    def render_revision(self) -> int:
+        return self._render_revision
+
     def invalidate_render_page(self, page_num: int):
         """Drop every cached zoom-level for one page (its content changed)."""
+        self._render_revision += 1
         for key in [k for k in self._render_cache if k[0] == page_num]:
             _remove_cached_render(self._render_cache_owner, key)
 
     def invalidate_render_cache(self):
         """Drop the whole cache (doc reopened/saved, pages reordered/deleted)."""
+        self._render_revision += 1
         for key in list(self._render_cache):
             _remove_cached_render(self._render_cache_owner, key)
 
@@ -601,6 +610,7 @@ class PDFDocument:
         self._render_scale = None    # different document, different geometry
         self.doc = fitz_doc
         self.path = None
+        self.detail_file_stamp = None
         self._structure_changed = False   # brand new document, nothing to compare to
         self._authenticated_as = 0        # a merged document carries no protection
 
@@ -683,6 +693,7 @@ class PDFDocument:
                 return False
             self.doc = candidate
             self.path = path
+            self.detail_file_stamp = file_stamp(path)
             return True
         except Exception as e:
             print(f"Open error: {e}")
@@ -772,6 +783,7 @@ class PDFDocument:
             return False
         self.doc = self._locked
         self.path = self._locked_path
+        self.detail_file_stamp = file_stamp(self.path)
         self._locked = None
         self._locked_path = None
         self._authenticated_as = code
@@ -835,6 +847,7 @@ class PDFDocument:
             self.doc.close()
         self.doc = None
         self.path = None
+        self.detail_file_stamp = None
         self._discard_locked()
         self.failed_unlock_attempts = 0
         self._authenticated_as = 0
@@ -914,6 +927,21 @@ class PDFDocument:
         if not self.doc or page_num >= len(self.doc):
             return QPixmap()
         return self._render_page_at_zoom(self.doc[page_num], zoom)
+
+    def detail_worker_source(self, page_num: int) -> tuple[dict, bytes]:
+        """Describe the pristine file or snapshot only the live page."""
+        stamp = self.detail_file_stamp
+        if (stamp and not self.doc.is_dirty and not self.is_encrypted()
+                and not self.doc.stream and os.path.abspath(self.doc.name) == stamp[0]
+                and file_stamp(self.path) == stamp):
+            return {"path": stamp[0], "stamp": stamp, "page": page_num}, b""
+        # A clean editor view may have removed RapidPDF's baked annotations.
+        # MuPDF marks that handle as dirty even without a user edit, so the
+        # worker needs the exact page appearance, not a reread of the file.
+        with fitz.open() as snapshot:
+            snapshot.insert_pdf(self.doc, from_page=page_num, to_page=page_num, links=False)
+            data = snapshot.tobytes()
+        return {"snapshot_size": len(data), "page": 0}, data
 
     def render_thumbnail(self, page_num: int, max_width: int = 110) -> QPixmap:
         if not self.doc or page_num >= len(self.doc):
@@ -1299,6 +1327,7 @@ class PDFDocument:
                               encryption=fitz.PDF_ENCRYPT_KEEP)
             # Adopt the target as the canonical path so later saves write in place.
             self.path = target
+            self.detail_file_stamp = file_stamp(target)
             # Whatever this document owed the other side of a page move is now
             # on disk, so the close prompt has nothing left to warn about.
             self.clear_transfer_ledger()

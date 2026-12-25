@@ -18,6 +18,7 @@ from PySide6.QtGui import (
 
 from core.render_scale import RENDER_SCALE_LADDER
 from ui.navigation import Destination, ViewPosition
+from ui.page_detail import PageBackgroundItem, ViewportDetail
 from ui.theme import LIGHT
 from ui.scrolling import (
     TRACKPAD_NOTCH_PX, WHEEL_NOTCH, scroll_area_by_pixels, wheel_pixels,
@@ -887,7 +888,7 @@ class PDFCanvas(QGraphicsView):
         # value to sit at while there is no document, because it is what every
         # build before adaptive scaling used for everything.
         self._zoom = RENDER_SCALE_LADDER[0]
-        self._bg_item: QGraphicsPixmapItem | None = None
+        self._bg_item: PageBackgroundItem | None = None
 
         self._page_annotations: dict[int, list] = {}
 
@@ -1048,6 +1049,7 @@ class PDFCanvas(QGraphicsView):
         self._hit_fill.setAlpha(_HIT_ALPHA)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._page_detail = ViewportDetail(self)
 
     # ------------------------------------------------------------------
     # Public API
@@ -1207,7 +1209,11 @@ class PDFCanvas(QGraphicsView):
         self._drag_anchor = None
         self._drag_applied = QPointF(0, 0)
 
+    def release_page_detail(self):
+        self._page_detail.reset()
+
     def set_document(self, doc):
+        self.release_page_detail()
         self._doc = doc
         # Fix the scene units before drawing anything. Background pixmaps can
         # have different resolutions without changing the existing markup.
@@ -1237,6 +1243,7 @@ class PDFCanvas(QGraphicsView):
             return
         if page_num == self._current_page and not immediate:
             return
+        self._page_detail.reset()
         self._cancel_interaction()
         # Hide the outgoing page's overlays now; the incoming page's background and
         # overlays are drawn by the (possibly debounced) render.
@@ -2676,10 +2683,12 @@ class PDFCanvas(QGraphicsView):
         self.page_loaded.emit(page_num)
 
     def _draw_page_background(self, page_num: int):
+        self._page_detail.reset()
         raster_scale = self._doc.page_raster_scale(page_num)
         pixmap = self._doc.render_page_cached(page_num, raster_scale)
         if self._bg_item is None:
-            self._bg_item = self._scene.addPixmap(pixmap)
+            self._bg_item = PageBackgroundItem(pixmap, self.viewport())
+            self._scene.addItem(self._bg_item)
             self._bg_item.setZValue(-1)
             self._bg_item.setShapeMode(QGraphicsPixmapItem.ShapeMode.BoundingRectShape)
             self._bg_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -2691,6 +2700,7 @@ class PDFCanvas(QGraphicsView):
             self._bg_item.setTransform(QTransform.fromScale(
                 scene_width / pixmap.width(), scene_height / pixmap.height()))
         self._scene.setSceneRect(0, 0, scene_width, scene_height)
+        self._page_detail.viewport_changed()
 
     def _apply_pending_scroll(self):
         """Position a continuous-scroll page turn at the top/bottom of the new page.
