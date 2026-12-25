@@ -1393,6 +1393,7 @@ class PDFDocument:
         shape = page.new_shape()
         latin = fitz.Font("helv")
         unicode_font = None
+        inserted = False
         for x0, y0, x1, y1, text in words:
             font, name = latin, "helv"
             if any(ord(char) > 255 for char in text):
@@ -1406,9 +1407,10 @@ class PDFDocument:
                 continue
             baseline = fitz.Point(x0, y0 + size * font.ascender)
             stretch = fitz.Matrix((x1 - x0) / width, 1)
-            shape.insert_text(baseline, text, fontsize=size, fontname=name,
-                              render_mode=3, morph=(baseline, stretch))
-        if not shape.text_cont:
+            lines = shape.insert_text(baseline, text, fontsize=size, fontname=name,
+                                      render_mode=3, morph=(baseline, stretch))
+            inserted = inserted or lines > 0
+        if not inserted:
             return False
         shape.commit()
         self.invalidate_render_page(page_num)

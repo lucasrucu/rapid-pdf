@@ -1255,9 +1255,10 @@ class DocumentView(QWidget):
         current = dialog.addButton("Current page", QMessageBox.ButtonRole.ActionRole)
         selection = sorted(set(self.selected_page_rows()))
         selected = None
-        if len(selection) > 1:
-            selected = dialog.addButton(f"Selected pages ({len(selection)})",
-                                        QMessageBox.ButtonRole.ActionRole)
+        if selection and selection != [self._current_page]:
+            label = ("Selected page" if len(selection) == 1
+                     else f"Selected pages ({len(selection)})")
+            selected = dialog.addButton(label, QMessageBox.ButtonRole.ActionRole)
         entire = dialog.addButton("Entire PDF", QMessageBox.ButtonRole.ActionRole)
         dialog.addButton(QMessageBox.StandardButton.Cancel)
         dialog.setDefaultButton(current)
