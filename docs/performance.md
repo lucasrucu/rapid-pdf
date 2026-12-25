@@ -1,5 +1,55 @@
 # rapid-pdf rendering & performance
 
+## RapidPDF 2.1.0 drawing-pack check
+
+The public Planning Inspectorate scheme layout plans contain 9 A4 pages and
+12 A1 drawing sheets. The original file also contains three outline entries
+and 18 internal page links. The Windows check followed an internal link and a
+nested bookmark, then verified page, zoom, and scroll restoration. A separate
+copy added a custom page label for a typed Go to page check.
+[Planning Inspectorate drawing pack](https://nsip-documents.planninginspectorate.gov.uk/published-documents/TR010030-000916-TR010030_Volume_2.8%20%281%29%20-%20Scheme%20Layout%20Plans%20%28Sheets%201-10%20of%2031%29.pdf)
+
+| Same-file Windows measurement | 2.0.0 p95 | 2.1.0 p95 | Samples per build |
+|---|---:|---:|---:|
+| Open through first usable page | 1,174 ms | 665 ms | 5 |
+| Cold turns to A1 drawings | 5,587 ms | 5,546 ms | 20 |
+| Warm A1 revisits | 9.7 ms | 13.4 ms | 10 |
+| First frame of a zoom gesture | 10.2 ms | 10.1 ms | 5 |
+
+At 400% zoom, viewport refinement finished in 0.64 seconds on one A1 sheet
+and 3.28 seconds on a denser sheet. Detail arrived progressively from a
+separate process. The viewport kept showing the base render during the wait,
+and the longest gap between UI timer pulses during those requests was 38 ms.
+The two refined viewports each held about 2.45 MiB of tile pixels. Cold turns
+still include the whole-page render and visible thumbnail work.
+
+## RapidPDF 2.0.0 release check
+
+`python tools/measure_editor.py --fixtures <folder> --runs 5` generates and
+reuses synthetic fixtures. Use `--source <checkout>` to measure a different
+build on the same machine. Open measures window creation through the first
+usable page. Page turns include the editor and visible thumbnail work.
+
+On the same Windows workstation, five runs per fixture gave the following
+results. The previous build is the source before the editor refresh. All
+measurements were made with offscreen Qt. OCR cancellation here was requested
+immediately after starting and measures startup cancellation.
+
+| Fixture | p95 open | p95 cold page turn | Other result |
+|---|---:|---:|---|
+| A4 cover and A1 drawings | 111 → 78 ms | 264 → 52 ms | Largest page raster 138 → 35 MiB |
+| 500-page text PDF | 414 → 381 ms | 28 → 15 ms | p95 first match 379 → 249 ms |
+| 1,000-page text PDF | 563 → 296 ms | 24 → 18 ms | p95 first match 762 → 483 ms |
+| 500-page scan | 315 → 174 ms | 68 → 61 ms | p95 OCR start 50 → 2 ms |
+| 1,000-page scan | 361 → 228 ms | 98 → 63 ms | p95 OCR start 76 → 3 ms |
+
+Peak process working set across the complete run dropped from 1,332 MiB to
+692 MiB. Five open tabs finished at 531 MiB and 507 MiB, respectively.
+Synthetic scans reuse image objects and synthetic drawings have simple vector
+work. Keep real drawing packs in the release check when available.
+
+## Rendering pipeline
+
 How rapid-pdf keeps a daily-use editor responsive on large engineering drawings
 (A1 Visio/AutoCAD sheets). Rasterising one A1 page at the default zoom costs
 ~100-150ms, so the design rule is simple: **rasterise as little as possible, as
@@ -18,9 +68,9 @@ late as possible, and never rasterise the same thing twice.**
 ## Page-pixmap cache (`PDFDocument._render_cache`)
 
 The single biggest win. `render_page_cached(page_num, zoom)` is an LRU cache of
-rendered `QPixmap`s keyed by `(page_num, round(zoom, 4))`, bounded to
-`RENDER_CACHE_MAX = 6` pages. The canvas calls it instead of the raw
-`render_page` in both `_load_page` and the post-lift re-render.
+rendered `QPixmap`s keyed by page and raster scale. It keeps up to six pages
+per document, with a 256 MiB byte budget across documents and windows. The
+canvas uses it for navigation and after a page edit or image lift.
 
 **What it buys.** A cache hit is effectively free (~0ms vs ~120ms for an A1
 page). The hot patterns that repeatedly render the *same* page+zoom now hit the
@@ -32,10 +82,11 @@ cache:
 - **Back/forth page navigation.** Flipping to a page you just left is instant.
 - **Reload-after-strip** on open, and organizer round-trips.
 
-**Bounding memory.** An A1 page at zoom 1.5 is ~3576×2526 px ≈ 36 MB of 32-bit
-pixels. Six of those is the ceiling; least-recently-used pages are evicted. This
-keeps memory sane on a 200-page set while still covering the realistic working
-window.
+**Bounding memory.** A1 at 1.5 uses about 34.5 MiB of pixels. The cache evicts the
+least-recently-used pages as needed. A visible raster stays on screen when its
+cache entry is evicted. In Automatic, the raster resolution comes from each
+page's dimensions. The background is scaled into fixed scene coordinates so
+markup and undo geometry stay stable as resolution changes from page to page.
 
 ### Cache invalidation: the correctness contract
 
@@ -48,6 +99,7 @@ still in place, or markup that was just stripped. So every content mutation in
 | `remove_image_placement` (lift) | `invalidate_render_page(page_num)` | one page |
 | `delete_tagged_annotations` (strip on open) | `invalidate_render_page(page_num)` | one page |
 | `write_annotations` (markup rewrite) | `invalidate_render_page(page_num)` | one page |
+| `add_ocr_text` | `invalidate_render_page(page_num)` | one page |
 | `save` (bake + in-place reopen) | `invalidate_render_cache()` | whole doc |
 | `reorder` / `move_page` / `delete_page` / `insert_document` | `invalidate_render_cache()` | whole doc (indices shift) |
 | `open` / `close` | `invalidate_render_cache()` | whole doc |
@@ -75,10 +127,9 @@ sits underneath both and doesn't disturb them.
   smooth scaling and repaints crisply. You get fluid motion mid-gesture and a
   sharp result at rest.
 
-The background page item uses `ItemCoordinateCache` (not `DeviceCoordinateCache`)
-+ `SmoothTransformation`. Item-coordinate caching keeps the cached tile bounded
-to the native raster size; device-coordinate caching would balloon to hundreds
-of MB when zoomed into an A1 drawing.
+The scene draws directly from the page pixmap. Keeping a second item cache
+would retain another raster of the same page. The image lift maps from scene
+coordinates into the current pixmap before cropping.
 
 ## Image lift: the path that felt slow
 

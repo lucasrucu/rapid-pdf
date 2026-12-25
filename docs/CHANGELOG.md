@@ -10,7 +10,21 @@ Releases before 1.6.0 were written up on the
 [Releases page](https://github.com/lucasrucu/rapid-pdf/releases) and are not
 backfilled here.
 
-## [2.0.0] - 2026-09-09
+## [2.1.0]
+
+- At deep zoom, sharpen the visible region of the drawing in a separate process after motion settles.
+- Open the PDF bookmark outline, jump to a page by its label, and use Back and Forward to restore the page, zoom, and scroll position. Select mode follows internal PDF links.
+- Save named markup styles and apply them to a compatible selection or the next drawing. Highlight selected page text and draw native arrow callouts.
+- Choose English, Spanish, or both when running OCR. See which requested pages were enhanced, skipped, or failed.
+
+## [2.0.0]
+
+### Editor and document workflow
+
+- Grouped the markup tools and added a collapsible Properties panel with selectable colors, border weight in points, live opacity preview, and rectangle label editing. Moved shortcut help into a searchable window on `F1` and added the zoom percentage to the footer.
+- Save recovery retains the edited PDF even if both the original file and the usual backup path are blocked. Saved rectangle labels, borderless rectangles, and text on rotated pages now retain their appearance. Undo respects save checkpoints and native markup keeps its layer order.
+- OCR adds invisible text to the original pages and works on a page selection. It preserves the original images, vector detail, links, bookmarks, and annotations. Find can start OCR, and reports the first available match while scanning the rest of the document.
+- Automatic sharpness uses the dimensions of the page being rendered. Large-format sheets can follow smaller pages without inheriting their raster resolution. The rendered-page cache shares a byte budget across documents.
 
 Major, not a minor, because two things users had are gone: portable builds no
 longer update themselves, and there is no longer a one-step rollback to the

@@ -516,7 +516,7 @@ def test_every_file_action_the_menu_calls_lands_on_the_view(win, monkeypatch):
     view. Phase 2 changes which view that is and nothing else."""
     calls = []
     for name in ("open_pdf", "combine_pdfs", "save_pdf", "save_pdf_as",
-                 "enhance_for_search", "copy_selection", "paste", "paste_image",
+                 "choose_ocr_scope", "copy_selection", "paste", "paste_image",
                  "delete_current_page", "open_search", "delete_key",
                  "bring_to_front", "send_to_back"):
         monkeypatch.setattr(win.view, name,
@@ -538,7 +538,7 @@ def test_every_file_action_the_menu_calls_lands_on_the_view(win, monkeypatch):
 
     assert calls == [
         "open_pdf", "combine_pdfs", "save_pdf", "save_pdf_as",
-        "enhance_for_search", "copy_selection", "paste", "paste_image",
+        "choose_ocr_scope", "copy_selection", "paste", "paste_image",
         "delete_current_page", "open_search", "delete_key",
         "bring_to_front", "send_to_back",
     ]

@@ -3,32 +3,46 @@ import json
 import os
 import re
 import tempfile
+import weakref
 from collections import OrderedDict
 from typing import NamedTuple
 
 from PySide6.QtGui import QPixmap, QImage
 
+from core.page_detail_worker import file_stamp
 from core.render_scale import AUTO, choose_render_scale
 from core.resources import bundled_tessdata_dir
 from core.settings import settings
 
 
-def _resolve_tessdata() -> str | None:
-    """Language data folder for the OCR engine embedded in PyMuPDF.
+class OcrLanguageDataError(RuntimeError):
+    """A requested Tesseract model is unavailable."""
 
-    Precedence: an explicit TESSDATA_PREFIX (the user knows best, e.g. for
-    extra languages) > the bundled assets/tessdata folder (ships with the
-    app, so OCR works on machines with no Tesseract install) > None, which
-    lets PyMuPDF hunt for an installed Tesseract-OCR like before."""
-    if os.environ.get("TESSDATA_PREFIX"):
-        return None   # pdfocr_tobytes reads the env var itself
-    return bundled_tessdata_dir()
+
+def _resolve_tessdata(language: str) -> str:
+    """Resolve and check every model so bilingual OCR cannot silently fall back."""
+    override = os.environ.get("TESSDATA_PREFIX")
+    try:
+        folder = fitz.get_tessdata(override or bundled_tessdata_dir())
+    except RuntimeError as error:
+        raise OcrLanguageDataError(
+            "OCR language data is unavailable. Reinstall RapidPDF to restore it."
+        ) from error
+    missing = [code for code in language.split("+")
+               if not os.path.isfile(os.path.join(folder, f"{code}.traineddata"))]
+    if missing:
+        names = ", ".join(f"{code}.traineddata" for code in missing)
+        repair = ("Replace the missing data or unset TESSDATA_PREFIX to use RapidPDF's bundled models."
+                  if override else "Reinstall RapidPDF to restore the bundled models.")
+        raise OcrLanguageDataError(f"Missing OCR language data ({names}). {repair}")
+    return folder
 
 
 RAPID_PDF_TAG = "rapid-pdf"
 # Name of the embedded file that carries the editable annotation model, so a
 # document saved by rapid-pdf reopens with its objects still movable/editable.
 MODEL_EMBED_NAME = "rapid_pdf_model.json"
+_RETAINED_ANNOTATION_KEY = "RapidPDFRetained"
 
 # How many rendered page pixmaps to keep in the LRU cache. A1 drawings rasterise
 # to large QPixmaps (a 2384x1684pt page at zoom 1.5 is ~3576x2526 px ≈ 36 MB of
@@ -36,6 +50,27 @@ MODEL_EMBED_NAME = "rapid_pdf_model.json"
 # still covering the realistic hot pattern: lift + reload + a couple of
 # page-switch round-trips all hit the same page+zoom.
 RENDER_CACHE_MAX = 6
+RENDER_CACHE_BYTES = 256 * 1024 * 1024
+
+# Qt owns the raster backing store. Budget the cached pixels across all
+# documents, including active tabs in different windows. Weak owner references
+# keep a forgotten document from leaving its cached pages in this queue.
+_render_cache_lru: OrderedDict = OrderedDict()
+_render_cache_bytes = 0
+
+
+def _remove_cached_render(owner, key):
+    global _render_cache_bytes
+    _render_cache_bytes -= _render_cache_lru.pop((owner, key), 0)
+    doc = owner()
+    if doc is not None:
+        doc._render_cache.pop(key, None)
+
+
+def _release_cached_renders(owner):
+    for entry_owner, key in list(_render_cache_lru):
+        if entry_owner is owner:
+            _remove_cached_render(owner, key)
 
 # How a save is going to be written. INCREMENTAL appends a new revision to the
 # end of the existing file and leaves every byte already in it alone, which is
@@ -396,12 +431,8 @@ def _strip_signature_values(doc) -> int:
 def _highlight_quad(visible_rect, derot) -> "fitz.Quad":
     """The quad to hand add_highlight_annot for a freehand highlight box.
 
-    ONE QUAD FROM THE RECT, AND THAT IS DELIBERATE. A PDF highlight normally
-    carries one quad per line of selected text, because that is where it comes
-    from in a reader. Rapid PDF's highlight is not a text selection at all: the
-    user drags a box over a drawing, which may have no text under it whatsoever.
-    A single quad covering that box is the honest translation, and it is what
-    every reader then paints.
+    A text highlight can carry multiple quads. A legacy freehand highlight
+    uses one quad covering the box the user drew, regardless of its contents.
 
     THE CORNERS ARE MAPPED INDIVIDUALLY, not taken from the derotated bounding
     box, and on a rotated page the difference is visible. MuPDF gives a
@@ -456,11 +487,15 @@ def source_is_readable(source) -> bool:
 class PDFDocument:
     def __init__(self):
         self.doc: fitz.Document | None = None
+        self._render_revision = 0
+        self.detail_file_stamp = None
         self.path: str | None = None
         # Why the last save() returned False, in words fit to show a user, or
         # None. Set on every failure and cleared at the top of every save, so
         # the caller reads it immediately after a False and never later.
         self.last_save_error: str | None = None
+        self.last_save_recovered = False
+        self._preserve_unmodeled_annotations = False
         # Why the last open() returned False, in words fit to show a user, or
         # None. Same contract as last_save_error: read it straight after a False.
         self.last_open_error: str | None = None
@@ -493,11 +528,11 @@ class PDFDocument:
         # correctness regression worse than slowness. See invalidate_* below and
         # the call sites in canvas/main_window.
         self._render_cache: "OrderedDict[tuple, QPixmap]" = OrderedDict()
-        # The raster scale this document's pages are drawn at, decided once from
-        # page geometry on first ask and then never again. None means "not yet
-        # decided"; see render_scale() for why it is settled once and not
-        # recomputed when the setting changes.
+        self._render_cache_owner = weakref.ref(self, _release_cached_renders)
+        # The scene scale stays fixed so marks and undo geometry are stable.
+        # The raster scale can still vary by page in Automatic mode.
         self._render_scale: float | None = None
+        self._render_scale_setting = AUTO
         # An encrypted file that open() reached but could not read, held back
         # from `self.doc` on purpose. `self.doc` means "a document that can be
         # read", and every is_open/render/save path in the app relies on that,
@@ -533,29 +568,43 @@ class PDFDocument:
         fine). Any mutation of the page's content must call invalidate_render_page
         (single page) or invalidate_render_cache (whole doc) first.
         """
+        global _render_cache_bytes
         key = (page_num, self._zoom_key(zoom))
+        cache_key = (self._render_cache_owner, key)
         pix = self._render_cache.get(key)
         if pix is not None:
             self._render_cache.move_to_end(key)   # mark most-recently-used
+            _render_cache_lru.move_to_end(cache_key)
             return pix
         pix = self.render_page(page_num, zoom)
-        # Don't cache an empty/failed render (e.g. doc closed); a later valid
-        # render must not be shadowed by a cached blank.
-        if not pix.isNull():
+        # A single raster may exceed the cache budget with Sharpest selected.
+        # Render it for the current view without evicting other documents.
+        size = pix.width() * pix.height() * max(4, (pix.depth() + 7) // 8)
+        if 0 < size <= RENDER_CACHE_BYTES:
             self._render_cache[key] = pix
-            self._render_cache.move_to_end(key)
-            while len(self._render_cache) > RENDER_CACHE_MAX:
-                self._render_cache.popitem(last=False)   # evict least-recently-used
+            _render_cache_lru[cache_key] = size
+            _render_cache_bytes += size
+            if len(self._render_cache) > RENDER_CACHE_MAX:
+                _remove_cached_render(self._render_cache_owner, next(iter(self._render_cache)))
+            while _render_cache_bytes > RENDER_CACHE_BYTES:
+                _remove_cached_render(*next(iter(_render_cache_lru)))
         return pix
+
+    @property
+    def render_revision(self) -> int:
+        return self._render_revision
 
     def invalidate_render_page(self, page_num: int):
         """Drop every cached zoom-level for one page (its content changed)."""
+        self._render_revision += 1
         for key in [k for k in self._render_cache if k[0] == page_num]:
-            del self._render_cache[key]
+            _remove_cached_render(self._render_cache_owner, key)
 
     def invalidate_render_cache(self):
         """Drop the whole cache (doc reopened/saved, pages reordered/deleted)."""
-        self._render_cache.clear()
+        self._render_revision += 1
+        for key in list(self._render_cache):
+            _remove_cached_render(self._render_cache_owner, key)
 
     def adopt(self, fitz_doc):
         """Take ownership of an in-memory fitz document (e.g. the Combine
@@ -568,30 +617,23 @@ class PDFDocument:
         self._render_scale = None    # different document, different geometry
         self.doc = fitz_doc
         self.path = None
+        self.detail_file_stamp = None
         self._structure_changed = False   # brand new document, nothing to compare to
         self._authenticated_as = 0        # a merged document carries no protection
 
+    def worker_snapshot_bytes(self) -> bytes:
+        """Serialize pages for a private OCR or search handle."""
+        if not self.is_encrypted():
+            return self.doc.tobytes()
+        # Serializing a live encrypted handle with the default options can
+        # remove its encryption trailer from the next incremental write.
+        # Only the private working copy may be serialized without encryption.
+        with fitz.open() as snapshot:
+            snapshot.insert_pdf(self.doc)
+            return snapshot.tobytes()
+
     def replace_from_bytes(self, payload: bytes) -> bool:
-        """Swap this document's CONTENT for `payload`, keeping its identity.
-
-        The landing point for work done on a private copy of this document on
-        a background thread: see core/ocr_worker.py, which OCRs its own
-        independent fitz.Document because PyMuPDF documents are not thread
-        safe, and hands the finished file back as bytes for the UI thread to
-        apply here.
-
-        Not `adopt`, and the difference is the whole reason this exists.
-        `adopt` takes over from a genuinely different document, so it drops the
-        path and forces the next save through Save As. This is the SAME
-        document with new page content, so the path stays and the next Ctrl+S
-        writes where it always would have.
-
-        `_render_scale` is deliberately NOT reset either. Page geometry is
-        unchanged by an OCR pass, and the scale is baked into the scene
-        coordinates of every annotation on the document and into the undo
-        stack behind them: see `render_scale` for why changing it under a live
-        document is not a thing that can be done in isolation.
-        """
+        """Replace document content while preserving its path and scene scale."""
         if not payload:
             return False
         try:
@@ -658,6 +700,7 @@ class PDFDocument:
                 return False
             self.doc = candidate
             self.path = path
+            self.detail_file_stamp = file_stamp(path)
             return True
         except Exception as e:
             print(f"Open error: {e}")
@@ -747,6 +790,7 @@ class PDFDocument:
             return False
         self.doc = self._locked
         self.path = self._locked_path
+        self.detail_file_stamp = file_stamp(self.path)
         self._locked = None
         self._locked_path = None
         self._authenticated_as = code
@@ -810,6 +854,7 @@ class PDFDocument:
             self.doc.close()
         self.doc = None
         self.path = None
+        self.detail_file_stamp = None
         self._discard_locked()
         self.failed_unlock_attempts = 0
         self._authenticated_as = 0
@@ -817,6 +862,7 @@ class PDFDocument:
         self.invalidate_render_cache()
         self._render_scale = None
         self._structure_changed = False
+        self._preserve_unmodeled_annotations = False
 
     def is_open(self) -> bool:
         """Whether there is a document here that can still be read.
@@ -836,39 +882,27 @@ class PDFDocument:
         return (r.width, r.height)
 
     def render_scale(self) -> float:
-        """The raster scale for THIS document, decided once and then fixed.
+        """The document's stable scene units per PDF point.
 
-        Asked for on the open path, before anything is drawn, and answered from
-        `page.bound()` on the first page, which costs nothing: the page's size
-        is in the PDF's own structure, so no rasterisation is needed to learn
-        it. See core/render_scale.py for the megapixel budget behind the choice
-        and the measurements that set it.
-
-        MEMOISED ON PURPOSE, and the memo is the feature rather than an
-        optimisation. Annotations live in scene space, which is rendered-pixel
-        space, so the scale is baked into the coordinates of every mark on the
-        document and into the undo stack behind them. Changing it while a
-        document is open would mean rescaling all of that in step. So the
-        answer is computed on first use and returned unchanged forever after:
-        the canvas can call this on every page load, a settings change lands on
-        the next tab the user opens, and a save (which reopens the file in
-        place) keeps the scale the markup was drawn against.
-
-        Reset only where a genuinely different document takes this object over:
-        `open`, `adopt` and `close`.
+        Keep the original cover-based choice for annotation geometry, undo and
+        saved zoom. Each page's background raster has its own resolution.
         """
         if self._render_scale is None:
             width, height = self.get_page_size(0)
             try:
-                setting = settings().view.render_scale
+                self._render_scale_setting = settings().view.render_scale
             except Exception:
-                # A settings store that cannot be built must not stop a file
-                # opening. Auto is the default anyway, so this loses nothing
-                # but an explicit override nobody can read.
-                setting = AUTO
+                self._render_scale_setting = AUTO
             self._render_scale = choose_render_scale(
-                width, height, self.page_count(), setting)
+                width, height, self.page_count(), self._render_scale_setting)
         return self._render_scale
+
+    def page_raster_scale(self, page_num: int) -> float:
+        """Choose resolution from this page, with the tab's original preference."""
+        self.render_scale()
+        width, height = self.get_page_size(page_num)
+        return choose_render_scale(width, height, self.page_count(),
+                                   self._render_scale_setting)
 
     @staticmethod
     def _render_page_at_zoom(page, zoom: float) -> QPixmap:
@@ -901,6 +935,21 @@ class PDFDocument:
             return QPixmap()
         return self._render_page_at_zoom(self.doc[page_num], zoom)
 
+    def detail_worker_source(self, page_num: int) -> tuple[dict, bytes]:
+        """Describe the pristine file or snapshot only the live page."""
+        stamp = self.detail_file_stamp
+        if (stamp and not self.doc.is_dirty and not self.is_encrypted()
+                and not self.doc.stream and os.path.abspath(self.doc.name) == stamp[0]
+                and file_stamp(self.path) == stamp):
+            return {"path": stamp[0], "stamp": stamp, "page": page_num}, b""
+        # A clean editor view may have removed RapidPDF's baked annotations.
+        # MuPDF marks that handle as dirty even without a user edit, so the
+        # worker needs the exact page appearance, not a reread of the file.
+        with fitz.open() as snapshot:
+            snapshot.insert_pdf(self.doc, from_page=page_num, to_page=page_num, links=False)
+            data = snapshot.tobytes()
+        return {"snapshot_size": len(data), "page": 0}, data
+
     def render_thumbnail(self, page_num: int, max_width: int = 110) -> QPixmap:
         if not self.doc or page_num >= len(self.doc):
             return QPixmap()
@@ -928,7 +977,6 @@ class PDFDocument:
         own `name` is what gets passed, and `target` is only checked to be that
         same file.
 
-        `stream` is the other half and it is the one that bites after OCR.
         `replace_from_bytes` swaps the content for a document opened from bytes
         while KEEPING `self.path`, so `path`, `is_same` and even
         `can_save_incrementally()` all still say yes while PyMuPDF would refuse.
@@ -1148,7 +1196,8 @@ class PDFDocument:
         out loud. If the finished file cannot be swapped over the original (it
         is open in Acrobat, it is read-only, a sync client has it locked, or
         another Rapid PDF window is holding it), the new content is salvaged
-        next to it as `<name>.pdf.bak` so no work is lost.
+        next to it as `<name>.pdf.bak` or kept at the temporary path if both
+        destinations are blocked.
 
         THAT SALVAGE USED TO BE SILENT. `save()` returned False, the window
         said "Could not save the PDF", and `self.path` was left naming the
@@ -1182,6 +1231,7 @@ class PDFDocument:
         """
         self.last_save_error = None
         self.last_save_blocked_by_signature = False
+        self.last_save_recovered = False
         if not self.doc or not (self.path or path):
             self.last_save_error = "There is no document to save."
             return False
@@ -1222,7 +1272,9 @@ class PDFDocument:
                               encryption=fitz.PDF_ENCRYPT_KEEP)
             elif is_same:
                 dir_path = os.path.dirname(os.path.abspath(target))
-                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False, dir=dir_path) as tf:
+                with tempfile.NamedTemporaryFile(
+                    prefix="RapidPDF-recovery-", suffix=".pdf", delete=False, dir=dir_path,
+                ) as tf:
                     tmp_path = tf.name
                 # If this write raises, the outer except cleans up tmp_path (the
                 # doc is still open and untouched, so the save simply fails safely).
@@ -1241,40 +1293,34 @@ class PDFDocument:
                     # already exists on Windows, which can leave a truncated,
                     # corrupt original if the process dies mid-copy.
                     os.replace(tmp_path, target)
-                except Exception as move_err:
-                    # Couldn't swap the new file in; salvage the new content so no
-                    # work is lost. Reopen from the .bak so the document stays live.
-                    bak = target + ".bak"
-                    try:
-                        os.replace(tmp_path, bak)
-                        self.doc = fitz.open(bak)
-                        # Adopt it. The live document IS this file now, so
-                        # letting `path` keep naming the original is what makes
-                        # the two diverge without anybody being told.
-                        self.path = bak
-                        raise RuntimeError(
-                            f"Could not overwrite:\n{target}\n\n"
-                            f"Your work was saved to:\n{bak}\n\n"
-                            "That file is now the open document. The original "
-                            "is unchanged. Close whatever is holding it (another "
-                            "window, Acrobat, a sync client) and use Save As to "
-                            "put this back over it."
-                        ) from move_err
-                    except RuntimeError:
-                        raise
-                    except Exception as bak_err:
-                        print(f"Save recovery error: {bak_err}")
-                        # Last resort: try reopening the original (unchanged on disk).
+                except OSError as move_err:
+                    # Keep the completed rewrite even when both destinations
+                    # are locked. Reopen that copy so page edits remain live.
+                    recovery = target + ".bak"
+                    # A previous failed save may have left another recoverable
+                    # revision here. Give this rewrite its own path in that case.
+                    if os.path.lexists(recovery):
+                        recovery = tmp_path
+                    else:
                         try:
-                            self.doc = fitz.open(target)
-                        except Exception:
-                            pass
-                        raise RuntimeError(
-                            f"Could not overwrite:\n{target}\n\n"
-                            "The edits could not be written anywhere and are "
-                            "still only in this window. Use Save As to put them "
-                            "somewhere writable before closing it."
-                        ) from move_err
+                            os.replace(tmp_path, recovery)
+                        except OSError:
+                            recovery = tmp_path
+                    tmp_path = None  # the completed PDF is now a recovery file
+                    self.path = recovery
+                    try:
+                        self._reopen_after_write(recovery)
+                    except Exception as reopen_error:
+                        print(f"Recovery file could not reopen: {reopen_error}")
+                    self.last_save_recovered = self.is_open()
+                    next_step = ("That file is now the open document. " if self.last_save_recovered
+                                 else "Open that file to continue editing. ")
+                    raise RuntimeError(
+                        f"Could not overwrite:\n{target}\n\n"
+                        f"Your work was saved to:\n{recovery}\n\n"
+                        f"{next_step}Close whatever is holding the original "
+                        "and use Save As to replace it."
+                    ) from move_err
                 # Reopen the freshly written file as the live document. An
                 # encrypted file that was unlocked in this session comes back
                 # LOCKED, because the file on disk still is: nothing here holds
@@ -1288,6 +1334,7 @@ class PDFDocument:
                               encryption=fitz.PDF_ENCRYPT_KEEP)
             # Adopt the target as the canonical path so later saves write in place.
             self.path = target
+            self.detail_file_stamp = file_stamp(target)
             # Whatever this document owed the other side of a page move is now
             # on disk, so the close prompt has nothing left to warn about.
             self.clear_transfer_ledger()
@@ -1330,50 +1377,84 @@ class PDFDocument:
         except Exception:
             return False
 
-    def ocr_page(self, page_num: int, language: str = "eng", dpi: int = 150) -> bool:
-        """Replace this page's content with an OCR'd version carrying an
-        invisible, searchable text layer, via the Tesseract engine compiled
-        into PyMuPDF (no tesseract.exe needed at runtime).
+    def recognize_ocr_page(self, page_num: int, language: str = "eng",
+                           dpi: int = 150) -> list[tuple]:
+        """Return recognized words in unrotated PDF page coordinates.
 
-        Only meant to be called on pages that fail page_has_text() (i.e.
-        scanned/image-only pages). This rasterizes the page, so running it
-        on a page that already has real vector text/graphics would destroy
-        that content, not just add a text layer alongside it.
-
-        Note: fitz.Page.get_textpage_ocr() alone does NOT persist a text
-        layer into the saved file. It only returns an in-memory TextPage
-        for immediate extraction. Producing bytes via Pixmap.pdfocr_tobytes()
-        and splicing that in as the new page is what actually survives
-        doc.save() and a later reopen (verified by testing).
-
-        Dependency note: the OCR ENGINE is embedded in PyMuPDF, but the
-        LANGUAGE DATA is not. _resolve_tessdata() supplies it: a user-set
-        TESSDATA_PREFIX first, then the bundled assets/tessdata (ships in
-        the installer, so OCR works on machines without Tesseract), then
-        PyMuPDF's own hunt for an installed Tesseract-OCR. Only if all
-        three come up empty does this raise RuntimeError("No tessdata
-        specified and Tesseract is not installed"). Callers must surface
-        errors to the user instead of swallowing them.
-
-        Returns True on success; raises on OCR failure so the caller can
-        report the real reason (the old behavior of returning False buried
-        the missing-tessdata error).
+        The raster is input for Tesseract only. Digital words block overlapping
+        OCR words, so a small text header cannot hide the rest of a scanned page.
         """
-        if not self.doc or page_num >= len(self.doc):
+        page = self.doc[page_num]
+        text_page = page.get_textpage(flags=fitz.TEXTFLAGS_WORDS | fitz.TEXT_PRESERVE_IMAGES)
+        native = [fitz.Rect(word[:4]) for word in text_page.extractWORDS()]
+        if native and not text_page.extractIMGINFO():
+            return []
+        del text_page
+
+        # Limit OCR's transient RGB raster even on large-format drawings.
+        max_pixels = 16_000_000
+        area = page.rect.get_area()
+        if area <= 0:
+            return []
+        dpi = max(1, min(dpi, int(72 * (max_pixels / area) ** 0.5)))
+        scale = dpi / 72
+        matrix = page.derotation_matrix * fitz.Matrix(scale, scale)
+        tessdata = _resolve_tessdata(language)
+        pix = page.get_pixmap(matrix=matrix, annots=False)
+        pix.set_dpi(dpi, dpi)
+        origin_x, origin_y = pix.x / scale, pix.y / scale
+        ocr = pix.pdfocr_tobytes(compress=True, language=language,
+                                 tessdata=tessdata)
+        del pix
+        with fitz.open("pdf", ocr) as recognized:
+            words = recognized[0].get_text("words")
+
+        # Index native text by vertical bands so a dense mixed page does not
+        # compare each recognized word to every native word on the page.
+        band_height = 32
+        native_by_band: dict[int, list] = {}
+        for box in native:
+            for band in range(int(box.y0 // band_height), int(box.y1 // band_height) + 1):
+                native_by_band.setdefault(band, []).append(box)
+
+        result = []
+        for x0, y0, x1, y1, text, *_ in words:
+            box = fitz.Rect(x0 + origin_x, y0 + origin_y, x1 + origin_x, y1 + origin_y)
+            area = box.get_area()
+            bands = range(int(box.y0 // band_height), int(box.y1 // band_height) + 1)
+            if area and not any((box & other).get_area() >= area * 0.5
+                                for band in bands for other in native_by_band.get(band, ())):
+                result.append((*box, text))
+        return result
+
+    def add_ocr_text(self, page_num: int, words: list[tuple]) -> bool:
+        """Append invisible, selectable words without replacing the page."""
+        if not words:
             return False
         page = self.doc[page_num]
-        pix = page.get_pixmap(dpi=dpi)
-        ocr_bytes = pix.pdfocr_tobytes(compress=True, language=language,
-                                       tessdata=_resolve_tessdata())
-        ocr_src = fitz.open("pdf", ocr_bytes)
-        try:
-            # Insert the OCR'd replacement right after the original, then
-            # drop the original, which keeps this page's position in the
-            # document unchanged.
-            self.doc.insert_pdf(ocr_src, from_page=0, to_page=0, start_at=page_num + 1)
-        finally:
-            ocr_src.close()
-        self.doc.delete_page(page_num)
+        shape = page.new_shape()
+        latin = fitz.Font("helv")
+        unicode_font = None
+        inserted = False
+        for x0, y0, x1, y1, text in words:
+            font, name = latin, "helv"
+            if any(ord(char) > 255 for char in text):
+                if unicode_font is None:
+                    unicode_font = fitz.Font("cjk")
+                    page.insert_font(fontname="RapidOcrUnicode", fontbuffer=unicode_font.buffer)
+                font, name = unicode_font, "RapidOcrUnicode"
+            size = (y1 - y0) / (font.ascender - font.descender)
+            width = font.text_length(text, fontsize=size)
+            if not width:
+                continue
+            baseline = fitz.Point(x0, y0 + size * font.ascender)
+            stretch = fitz.Matrix((x1 - x0) / width, 1)
+            lines = shape.insert_text(baseline, text, fontsize=size, fontname=name,
+                                      render_mode=3, morph=(baseline, stretch))
+            inserted = inserted or lines > 0
+        if not inserted:
+            return False
+        shape.commit()
         self.invalidate_render_page(page_num)
         return True
 
@@ -1518,6 +1599,7 @@ class PDFDocument:
                 clone.insert_pdf(self.doc)
                 writer = PDFDocument()
                 writer.doc = clone           # reuse write_annotations on the clone
+                writer._preserve_unmodeled_annotations = self._preserve_unmodeled_annotations
                 try:
                     for pn, dicts in dicts_by_page.items():
                         if dicts and 0 <= pn < len(clone):
@@ -1985,16 +2067,62 @@ class PDFDocument:
                 except Exception:
                     pass
             self.doc.embfile_add(MODEL_EMBED_NAME, data)
+            self._preserve_unmodeled_annotations = False
         except Exception as e:
             print(f"Embed model error: {e}")
 
-    def read_annotation_model(self) -> dict | None:
-        """Return the embedded editable annotation model, or None if absent.
+    def _annotation_model_is_valid(self, model) -> bool:
+        def scalar(value):
+            return type(value) in (int, float) and abs(value) <= 1e9
 
-        If the file carries more than one copy (a stale duplicate from an older
-        save), pick the richest (the one describing the most annotations) so a
-        leftover earlier copy can never override the latest saved markup.
-        """
+        def vector(value, size):
+            return isinstance(value, list) and len(value) == size and all(map(scalar, value))
+
+        if not isinstance(model, dict) or model.get("version") != 1:
+            return False
+        pages = model.get("pages")
+        if not isinstance(pages, dict):
+            return False
+        for page_id, items in pages.items():
+            try:
+                page_num = int(page_id)
+            except (ValueError, TypeError):
+                return False
+            if (str(page_num) != page_id or not 0 <= page_num < len(self.doc)
+                    or not isinstance(items, list)):
+                return False
+            for item in items:
+                if not isinstance(item, dict):
+                    return False
+                kind = item.get("type")
+                if kind in ("line", "arrow"):
+                    if not vector(item.get("p1"), 2) or not vector(item.get("p2"), 2):
+                        return False
+                elif kind in ("rect", "highlight", "text"):
+                    if not vector(item.get("rect"), 4):
+                        return False
+                    if kind == "highlight" and "quads" in item:
+                        quads = item["quads"]
+                        if not isinstance(quads, list) or not quads or not all(vector(q, 8) for q in quads):
+                            return False
+                else:
+                    return False
+                for key in ("color", "font_color", "stroke_color", "fill_color"):
+                    if key in item and (not vector(item[key], 3)
+                                        or not all(0 <= v <= 1 for v in item[key])):
+                        return False
+                opacity = item.get("opacity", 1)
+                width = item.get("line_width", 2)
+                size = item.get("font_size", 12)
+                if (not scalar(opacity) or not 0 <= opacity <= 1
+                        or not scalar(width) or width < 0
+                        or type(size) is not int or not 1 <= size <= 144
+                        or not isinstance(item.get("text", ""), str)):
+                    return False
+        return True
+
+    def read_annotation_model(self) -> dict | None:
+        """Use the richest valid model, leaving native markup if none validates."""
         if not self.doc:
             return None
         best, best_count = None, -1
@@ -2002,13 +2130,26 @@ class PDFDocument:
             try:
                 data = self.doc.embfile_get(name)
                 model = json.loads(bytes(data).decode("utf-8"))
+                if not self._annotation_model_is_valid(model):
+                    continue
             except Exception as e:
                 print(f"Read model error ({name}): {e}")
                 continue
-            count = sum(len(v) for v in model.get("pages", {}).values())
+            count = sum(len(items) for items in model["pages"].values())
             if count > best_count:
                 best, best_count = model, count
+        self._preserve_unmodeled_annotations = best is None
         return best
+
+    def retain_native_annotations(self):
+        """Preserve PDF markup when its editable items cannot be restored."""
+        self._preserve_unmodeled_annotations = True
+
+    def _model_annotations(self, page):
+        return [annot for annot in page.annots()
+                if annot.info.get("title") == RAPID_PDF_TAG
+                and self.doc.xref_get_key(annot.xref, _RETAINED_ANNOTATION_KEY)
+                != ("bool", "true")]
 
     def delete_tagged_annotations(self, page_num: int):
         """Strip rapid-pdf's baked annotations from a page.
@@ -2016,8 +2157,9 @@ class PDFDocument:
         Used on open so reconstructed editable items don't double-render on top of
         the markup that was baked into the file on the previous save.
 
-        THE TAG IS THE ONLY THING IT MATCHES ON, and that is what keeps files
-        written by older versions working. Highlights used to be baked as filled
+        The title tag keeps files written by older versions working. Native
+        appearances preserved after opening without a usable model are exempt.
+        Highlights used to be baked as filled
         Square annotations and are now baked as real Highlight text markup;
         both carry `title == RAPID_PDF_TAG`, so a document saved by 1.9.0 or
         earlier is still stripped, still rebuilt from its embedded JSON model
@@ -2028,11 +2170,41 @@ class PDFDocument:
         if not self.doc or page_num >= len(self.doc):
             return
         page = self.doc[page_num]
-        for a in list(page.annots()):
-            if a.info.get("title") == RAPID_PDF_TAG:
-                page.delete_annot(a)
+        for annot in self._model_annotations(page):
+            page.delete_annot(annot)
         # Baked markup just stripped from this page → its cached render is stale.
         self.invalidate_render_page(page_num)
+
+    @staticmethod
+    def _write_visible_text(page, bounds, text, font_size, color, *, center=False):
+        """Write an upright, borderless label in visible page coordinates."""
+        if bounds.is_empty or bounds.is_infinite:
+            return
+        if center:
+            line_count = 0
+            for paragraph in text.split("\n"):
+                line = ""
+                for word in paragraph.split():
+                    candidate = f"{line} {word}" if line else word
+                    if line and fitz.get_text_length(candidate, fontsize=font_size) > bounds.width:
+                        line_count += 1
+                        line = word
+                    else:
+                        line = candidate
+                line_count += 1
+            text_height = (line_count + 0.2) * font_size * 1.2
+            top_padding = max(0, (bounds.height - text_height) / 2)
+            bounds = fitz.Rect(bounds.x0, bounds.y0 + top_padding, bounds.x1, bounds.y1)
+        rect = bounds * page.derotation_matrix if page.rotation else bounds
+        label = page.add_freetext_annot(
+            rect, text,
+            fontsize=font_size,
+            text_color=color,
+            rotate=page.rotation,
+            align=fitz.TEXT_ALIGN_CENTER if center else fitz.TEXT_ALIGN_LEFT,
+        )
+        label.set_info(title=RAPID_PDF_TAG)
+        label.update()
 
     def write_annotations(self, page_num: int, annotations: list):
         """Replace all rapid-pdf-tagged annotations on this page with the given list.
@@ -2052,10 +2224,13 @@ class PDFDocument:
         # Page content is about to change (markup rewritten) → drop its cache.
         self.invalidate_render_page(page_num)
 
-        # Remove only our tagged annotations
-        to_delete = [a for a in page.annots() if a.info.get("title") == RAPID_PDF_TAG]
-        for a in to_delete:
-            page.delete_annot(a)
+        for annot in self._model_annotations(page):
+            if self._preserve_unmodeled_annotations:
+                # These have no editable counterpart. Keep their appearance and
+                # author through this save and through subsequent reopenings.
+                self.doc.xref_set_key(annot.xref, _RETAINED_ANNOTATION_KEY, "true")
+            else:
+                page.delete_annot(annot)
 
         for ann in annotations:
             ann_type = ann.get("type")
@@ -2091,8 +2266,12 @@ class PDFDocument:
                     # add_highlight_annot writes subtype /Highlight, which
                     # readers composite with a multiply blend, so whatever is
                     # underneath shows through the way a marker pen behaves.
-                    annot = page.add_highlight_annot(
-                        _highlight_quad(visible_rect, derot))
+                    quads = ann.get("quads")
+                    if quads:
+                        quads = [q * derot for q in quads] if derot is not None else quads
+                    else:
+                        quads = [_highlight_quad(visible_rect, derot)]
+                    annot = page.add_highlight_annot(quads)
                     # /C on a text-markup annotation is the marker colour and it
                     # goes in the STROKE slot. Passing fill= here is silently
                     # ignored, which is worth saying out loud because the rect
@@ -2119,20 +2298,25 @@ class PDFDocument:
                     annot = page.add_rect_annot(rect)
                     stroke = ann.get("stroke_color") or color or (0.0, 0.0, 0.0)
                     fill = ann.get("fill_color")
-                    colors = {"stroke": stroke}
-                    if fill:
-                        colors["fill"] = fill
-                    annot.set_colors(colors)
+                    width = ann.get("line_width", 2)
+                    # PDF treats a stroked path with width zero as a hairline.
+                    # An empty stroke color generates a fill-only appearance.
+                    annot.set_colors(stroke=stroke if width > 0 else [], fill=fill)
                     annot.set_opacity(opacity)
-                    annot.set_border(width=ann.get("line_width", 2))
-                    info = annot.info
-                    info["title"] = RAPID_PDF_TAG
-                    if ann.get("text"):
-                        info["content"] = ann["text"]
-                    annot.set_info(info)
+                    annot.set_border(width=width)
+                    annot.set_info(title=RAPID_PDF_TAG, content=ann.get("text", ""))
                     annot.update()
+                    if ann.get("text"):
+                        padding = ann.get("text_inset", 4)
+                        label_rect = visible_rect + (padding, padding, -padding, -padding)
+                        if not label_rect.is_empty:
+                            self._write_visible_text(
+                                page, label_rect, ann["text"],
+                                ann.get("font_size", 12),
+                                ann.get("font_color", (0.0, 0.0, 0.0)), center=True,
+                            )
 
-                elif ann_type == "line":
+                elif ann_type in ("line", "arrow"):
                     p1 = ann.get("p1")
                     p2 = ann.get("p2")
                     if p1 and p2:
@@ -2140,6 +2324,8 @@ class PDFDocument:
                             p1 = fitz.Point(p1) * derot
                             p2 = fitz.Point(p2) * derot
                         annot = page.add_line_annot(p1, p2)
+                        if ann_type == "arrow":
+                            annot.set_line_ends(fitz.PDF_ANNOT_LE_NONE, fitz.PDF_ANNOT_LE_OPEN_ARROW)
                         stroke = ann.get("color") or (0.0, 0.0, 0.0)
                         annot.set_colors(stroke=stroke)
                         annot.set_opacity(opacity)
@@ -2149,24 +2335,12 @@ class PDFDocument:
                         annot.set_info(info)
                         annot.update()
 
-                elif ann_type == "text":
-                    text = ann.get("text", "")
-                    font_size = ann.get("font_size", 12)
-                    color = ann.get("color", (0.0, 0.0, 0.0))
-                    if rect and text:
-                        if rect.is_empty or rect.is_infinite:
-                            print(f"Annotation write skipped (text): degenerate rect {rect}")
-                            continue
-                        annot = page.add_freetext_annot(
-                            rect, text,
-                            fontsize=font_size,
-                            text_color=color,
-                            fill_color=None,
-                        )
-                        info = annot.info
-                        info["title"] = RAPID_PDF_TAG
-                        annot.set_info(info)
-                        annot.update()
+                elif ann_type == "text" and visible_rect and ann.get("text"):
+                    self._write_visible_text(
+                        page, visible_rect, ann["text"],
+                        ann.get("font_size", 12),
+                        ann.get("color", (0.0, 0.0, 0.0)),
+                    )
 
                 elif ann_type == "image":
                     image_bytes = ann.get("image_bytes")

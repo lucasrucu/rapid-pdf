@@ -308,6 +308,40 @@ def test_the_search_runs_off_the_gui_thread_and_still_finds_every_hit(win, tmp_p
     assert [pn for pn, _ in view._search_hits] == [0, 1, 2]
 
 
+def test_search_shows_the_first_match_from_the_current_page(win):
+    view = win.view
+    searcher = _open_search(view)
+    view.jump_to_page(1)
+    view._search_bar._edit.setText("valve")
+    provisional = []
+    searcher.first_matches.connect(lambda term, hits: provisional.append(
+        (term, [page for page, _ in hits], view._search_term)))
+
+    view._search_step(1)
+
+    assert pump_until(lambda: view._search_term == "valve")
+    assert provisional == [("valve", [1], None)]
+    assert view.current_page() == 1
+    assert [page for page, _ in view._search_hits] == [0, 1, 2]
+
+
+def test_reordering_pages_discards_completed_search_hits(win):
+    view = win.view
+    _open_search(view)
+    view._search_bar._edit.setText("valve 0")
+    view._search_step(1)
+    assert pump_until(lambda: view._search_term == "valve 0")
+    assert [page for page, _ in view._search_hits] == [0]
+
+    view._reorder_pages([1, 0, 2], [0])
+
+    assert view._search_hits == []
+    view._search_step(1)
+    assert pump_until(lambda: view._search_term == "valve 0")
+    assert [page for page, _ in view._search_hits] == [1]
+    assert view.current_page() == 1
+
+
 def test_a_superseded_search_does_not_deliver_its_stale_results(win):
     """The one that matters most, and the reason the generation counter exists.
 

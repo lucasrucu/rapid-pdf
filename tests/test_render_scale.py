@@ -28,6 +28,7 @@ import sys
 
 import fitz
 import pytest
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -335,3 +336,115 @@ def test_actual_size_still_means_one_point_to_one_pixel(qt_app, store, tmp_path)
     canvas.actual_size()
     assert canvas.view_scale() * canvas.raster_scale() == pytest.approx(1.0,
                                                                        rel=0.01)
+
+
+def test_a1_raster_follows_its_own_size_after_an_a4_cover(qt_app, store, tmp_path):
+    from ui.canvas import PDFCanvas
+
+    path = tmp_path / "mixed.pdf"
+    with fitz.open() as raw:
+        raw.new_page(width=A4[0], height=A4[1])
+        drawing = raw.new_page(width=A1[0], height=A1[1])
+        rect = fitz.Rect(20, 40, 70, 95)
+        pixels = fitz.Pixmap(fitz.csRGB, (0, 0, 2, 2), False)
+        pixels.clear_with(180)
+        drawing.insert_image(rect, pixmap=pixels)
+        raw.save(path)
+
+    doc = PDFDocument()
+    assert doc.open(str(path))
+    canvas = PDFCanvas()
+    canvas.set_document(doc)
+    canvas.set_page(1, immediate=True)
+
+    assert canvas.raster_scale() == 3.0
+    assert canvas._bg_item.pixmap().width() == A1[0] * 1.5
+    assert canvas.sceneRect().width() == A1[0] * 3.0
+    assert canvas._bg_item.sceneBoundingRect() == canvas.sceneRect()
+    xref = doc.doc[1].get_images()[0][0]
+    item = canvas._lift_embedded_image(xref, rect)
+    assert item is not None
+    assert tuple(item.to_annotation_dict(canvas.raster_scale())["fitz_rect"]) == tuple(rect)
+    assert canvas._bg_item.pixmap().width() == A1[0] * 1.5
+    doc.close()
+
+
+def test_raster_budget_evicts_old_pages_across_documents(qt_app, monkeypatch):
+    from core import pdf_document
+
+    monkeypatch.setattr(pdf_document, "RENDER_CACHE_BYTES", 20_000)
+
+    def render(self, page_num, zoom):
+        pixmap = QPixmap(50, 50)
+        pixmap.fill(QColor("white"))
+        return pixmap
+
+    monkeypatch.setattr(PDFDocument, "render_page", render)
+    first, second = PDFDocument(), PDFDocument()
+    kept = first.render_page_cached(0)
+    second.render_page_cached(0)
+    assert first.render_page_cached(0) is kept  # becomes the most recent entry
+    second.render_page_cached(1)
+    assert (0, 1.5) in first._render_cache
+    assert list(second._render_cache) == [(1, 1.5)]
+    first.close()
+    second.close()
+
+
+def test_annotation_style_points_match_canvas_and_pdf_at_each_raster_scale(qt_app, store, tmp_path):
+    from unittest.mock import Mock
+    from PySide6.QtCore import QLineF, QPointF, QRectF
+    from ui.canvas import LineAnnotationItem, PDFCanvas, RectAnnotationItem, TextAnnotationItem
+
+    def red_height(samples, stride):
+        rows = {index // stride for index in range(0, len(samples), 3)
+                if samples[index] >= 200 and samples[index + 1] <= 50 and samples[index + 2] <= 50}
+        assert rows
+        return max(rows) - min(rows) + 1
+
+    pdf_heights = []
+    for setting, expected_scale in [(AUTO, 3.0), ("1.5", 1.5), ("2", 2.0), ("3", 3.0)]:
+        store.view.render_scale = setting
+        doc = make_doc(tmp_path, (400, 400), name=f"labels-{setting}.pdf")
+        canvas = PDFCanvas()
+        canvas.set_document(doc)
+        scale = canvas.raster_scale()
+        assert scale == expected_scale
+        rectangle = RectAnnotationItem(QRectF(20 * scale, 140 * scale, 200 * scale, 100 * scale),
+                                       QColor("black"), None, 1.0, 0)
+        rectangle.text = "Label"
+        rectangle.set_font_size(24)
+        rectangle.set_font_color(QColor("red"))
+        canvas._attach_item(rectangle)
+        line = LineAnnotationItem(QLineF(25 * scale, 310 * scale, 70 * scale, 310 * scale),
+                                  QColor("black"), 1.0, 0, 2)
+        canvas._attach_item(line)
+        assert rectangle.pen().widthF() / scale == 2
+        assert line.pen().widthF() / scale == 2
+        standalone = TextAnnotationItem(QPointF(20 * scale, 255 * scale), "Label",
+                                        QColor("red"), 24, 0)
+        canvas._attach_item(standalone)
+        assert standalone.font().pixelSize() / scale == 24
+
+        painter = Mock()
+        rectangle._draw_text(painter)
+        assert painter.setFont.call_args.args[0].pixelSize() / scale == 24
+
+        doc.write_annotations(0, canvas.get_all_annotation_dicts(0))
+        assert doc.save()
+        page = doc.doc[0]
+        labels = [annot for annot in page.annots() if annot.type[1] == "FreeText"]
+        assert len(labels) == 2
+        strokes = [annot.border["width"] for annot in page.annots()
+                   if annot.type[1] in ("Square", "Line")]
+        assert strokes == [2, 2]
+        for label in labels:
+            appearance = doc.doc.xref_get_key(label.xref, "DA")[1].split()
+            assert float(appearance[-2]) == 24
+            pixmap = page.get_pixmap(clip=label.rect)
+            pdf_heights.append(red_height(pixmap.samples, pixmap.stride))
+        canvas.set_document(None)
+        doc.close()
+
+    assert len(set(pdf_heights[::2])) == 1
+    assert len(set(pdf_heights[1::2])) == 1

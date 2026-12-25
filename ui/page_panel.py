@@ -8,7 +8,7 @@ from PySide6.QtGui import (
     QIcon, QPixmap, QColor, QPainter, QPen, QDrag, QKeySequence, QShortcut,
 )
 
-from ui.thumbnails import aspect_ratio_placeholder, draw_thumbnail, fit_size
+from ui.thumbnails import aspect_ratio_placeholder, draw_thumbnail, fit_size, visible_thumbnail_items
 from ui.theme import LIGHT
 from ui.scrolling import TrackpadScrollFilter
 from ui.page_commands import ROTATE_ACTIONS, ROTATE_SHORTCUTS, request_rotation
@@ -764,11 +764,8 @@ class PagePanel(QWidget):
         if not source_is_readable(source):
             return
         vp = self._list.viewport().rect().adjusted(0, -PREFETCH_PX, 0, PREFETCH_PX)
-        for i in range(self._list.count()):
+        for i, item in visible_thumbnail_items(self._list, vp):
             if i in self._rendered:
-                continue
-            item = self._list.item(i)
-            if item is None or not self._list.visualItemRect(item).intersects(vp):
                 continue
             thumb = source.render_thumbnail(i, max_width=self._render_width(i))
             item.setIcon(QIcon(thumb))

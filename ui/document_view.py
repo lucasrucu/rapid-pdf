@@ -84,19 +84,21 @@ way to remove a page ever turns up, it goes through those two methods too.
 import os
 import uuid
 
-from PySide6.QtCore import QElapsedTimer, Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QMessageBox, QTabWidget, QVBoxLayout,
     QWidget,
 )
 
-from core.ocr_worker import run_ocr_enhance
+from core.ocr_worker import OcrResult, ocr_file_stamp, run_ocr_enhance
 from core.page_ops import is_permutation
 from core.pdf_document import PDFDocument
 from core.settings import dialog_start_dir, remember_dialog_dir
 from ui.canvas import PDFCanvas
 from ui.combine_dialog import CombineDialog
+from ui.navigation import BookmarkOutline, NavigationHistory
+from ui.ocr_dialog import OcrOptionsDialog
 from ui.organizer import PageOrganizer
 from ui.page_commands import (
     DeletePagesCommand, InsertPagesCommand, ReorderPagesCommand,
@@ -220,6 +222,9 @@ class DocumentView(QWidget):
     #: active any more. The fit control is window chrome (see the module
     #: docstring), so the event has to cross the seam to reach it.
     fit_mode_broken = Signal()
+    zoom_changed = Signal()
+    navigation_changed = Signal()
+    highlight_availability_changed = Signal()
 
     #: A freshly opened document should start in the remembered view mode.
     #: Applying it means checking a status-bar button, which is the window's,
@@ -249,6 +254,13 @@ class DocumentView(QWidget):
         self._pending_path = None
         self._pending_view: dict = {}
         self._current_page = 0
+        self._navigation = NavigationHistory()
+        self._has_page_labels = None
+        self._last_page_label = None
+        self._outline = None
+        self._outline_stale = True
+        self._bookmarks_visible = False
+        self._page_panel_visible = True
         self._org_render = None  # throwaway clone backing the Organizer's markup thumbnails
         self._panel_render = None  # throwaway clone backing the left page panel's thumbnails
         self._dirty = False      # unsaved changes exist (annotations, page edits, merges)
@@ -277,7 +289,8 @@ class DocumentView(QWidget):
         self._active = True
         self._ocr_thread = None  # active OCR QThread, or None when idle
         self._ocr_worker = None  # keep a ref alive alongside the thread
-        self._ocr_closing = False  # set by _shutdown_ocr; see its docstring
+        self._ocr_job = None
+        self._ocr_file_stamp = None
         # Rows the page panel should end up with highlighted after the next
         # structural edit (the pages that were just moved). Consumed once.
         self._pending_page_selection = None
@@ -285,6 +298,7 @@ class DocumentView(QWidget):
         self._search_hits: list = []   # [(page_num, fitz.Rect), ...]
         self._search_index = -1
         self._search_term = None       # term the hits were computed for
+        self._search_start_page = 0
         self._search_timer = QTimer(self)   # search-as-you-type debounce
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
@@ -326,11 +340,12 @@ class DocumentView(QWidget):
 
         # ---- Tab 0: Editor ----
         editor_widget = QWidget()
-        editor_layout = QHBoxLayout(editor_widget)
+        self._editor_layout = editor_layout = QHBoxLayout(editor_widget)
         editor_layout.setContentsMargins(0, 0, 0, 0)
         editor_layout.setSpacing(0)
 
         self._page_panel = PagePanel()
+        self._page_panel.set_document(self._doc)
         self._page_panel.set_view(self)
         self._page_panel.page_selected.connect(self._on_page_selected)
         self._page_panel.pages_delete_requested.connect(self._delete_pages)
@@ -341,6 +356,7 @@ class DocumentView(QWidget):
         self._canvas = PDFCanvas()
         self._canvas.annotation_changed.connect(self._on_annotation_changed)
         self._canvas.page_changed.connect(self._on_canvas_page_changed)
+        self._canvas.link_activated.connect(self.goto_destination)
         # The canvas's edits move THIS document's revision counter, which is
         # what the modified marker is read off now. No cleanChanged connection:
         # the stack is about to become the whole window's (see set_undo_stack),
@@ -353,6 +369,7 @@ class DocumentView(QWidget):
         self._search_bar.next_requested.connect(lambda: self._search_step(1))
         self._search_bar.prev_requested.connect(lambda: self._search_step(-1))
         self._search_bar.closed.connect(self._on_search_closed)
+        self._search_bar.ocr_requested.connect(self.choose_ocr_scope)
         # Re-apply highlights once a (debounced) page render lands, since
         # _load_page clears any overlays that belonged to the previous page.
         self._canvas.page_loaded.connect(self._on_canvas_page_loaded)
@@ -365,15 +382,20 @@ class DocumentView(QWidget):
         editor_layout.addLayout(canvas_col, stretch=1)
 
         self._toolbar = ToolBar()
-        self._toolbar.tool_changed.connect(self._canvas.set_tool)
+        self._toolbar.tool_changed.connect(self._canvas.choose_markup_tool)
         self._toolbar.line_color_changed.connect(self._canvas.set_stroke_color)
         self._toolbar.fill_color_changed.connect(self._canvas.set_fill_color)
         self._toolbar.fill_cleared.connect(lambda: self._canvas.set_fill_enabled(False))
+        self._toolbar.border_cleared.connect(self._canvas.clear_border)
+        self._toolbar.opacity_previewed.connect(self._canvas.preview_opacity)
         self._toolbar.line_width_changed.connect(self._canvas.set_line_width)
         self._toolbar.opacity_changed.connect(self._canvas.set_opacity)
         self._toolbar.font_size_changed.connect(self._canvas.set_font_size)
         self._toolbar.font_color_changed.connect(self._canvas.set_font_color)
+        self._toolbar.label_requested.connect(self._canvas.edit_selected_label)
+        self._toolbar.preset_requested.connect(self._canvas.apply_style_preset)
         self._canvas.selection_changed.connect(self._toolbar.show_selection)
+        self._canvas.text_selection_changed.connect(lambda _count: self.highlight_availability_changed.emit())
         editor_layout.addWidget(self._toolbar)
 
         self._tabs.addTab(editor_widget, "Editor")
@@ -395,6 +417,7 @@ class DocumentView(QWidget):
         # The status bar's fit group listens for this; republish it so the
         # window never has to hold a reference to the canvas.
         self._canvas.fit_mode_broken.connect(self.fit_mode_broken)
+        self._canvas.zoom_changed.connect(self.zoom_changed)
 
     # ------------------------------------------------------------------
     # What the shell asks this view about itself
@@ -576,7 +599,8 @@ class DocumentView(QWidget):
     def set_page_panel_visible(self, visible: bool):
         """Driven by the View menu's Show Page Panel action, which owns the
         setting. The panel itself is per document, so it lives here."""
-        self._page_panel.setVisible(visible)
+        self._page_panel_visible = visible
+        self._page_panel.setVisible(visible and not self._bookmarks_visible)
 
     def set_fit_mode(self, mode: str):
         """Apply a page-fit mode to this view's canvas.
@@ -587,8 +611,14 @@ class DocumentView(QWidget):
         self._canvas.set_fit_mode(mode)
 
     def trigger_tool(self, tool: str):
-        """The v/h/r/l/t shortcuts, which are held at window level."""
+        """Apply a tool shortcut owned by the window."""
         self._toolbar.trigger_tool(tool)
+
+    def can_highlight_text(self) -> bool:
+        return self._tabs.currentIndex() == 0 and self._canvas.has_text_selection()
+
+    def highlight_selected_text(self) -> bool:
+        return self.can_highlight_text() and self._canvas.highlight_text_selection()
 
     def bring_to_front(self):
         self._canvas.bring_to_front()
@@ -596,14 +626,113 @@ class DocumentView(QWidget):
     def send_to_back(self):
         self._canvas.send_to_back()
 
-    def jump_to_page(self, page_num: int):
-        """A page number was typed into the status bar's page box.
+    def lookup_page_label(self, label):
+        if self.has_document():
+            try:
+                pages = self._doc.doc.get_page_numbers(label, only_one=True)
+                return pages[0] if pages else None
+            except (IndexError, RuntimeError, ValueError):
+                pass
+        return None
 
-        Moves the editor and, when it holds pages, the Organizer grid too, so
-        whichever tab is in front lands on the page that was asked for.
-        """
-        self._on_page_selected(page_num)
+    def current_page_label(self):
+        if not self.has_document():
+            return None
+        page = self._current_page
+        if self._last_page_label is not None and self._last_page_label[0] == page:
+            return self._last_page_label[1]
+        document = self._doc.doc
+        try:
+            if self._has_page_labels is None:
+                self._has_page_labels = bool(document.get_page_labels())
+            label = document[page].get_label() if self._has_page_labels else ""
+        except (IndexError, RuntimeError, ValueError):
+            label = ""
+        if label == str(page + 1):
+            label = ""
+        self._last_page_label = (page, label)
+        return label
+
+    def bookmarks_visible(self):
+        return self._bookmarks_visible
+
+    def set_bookmarks_visible(self, visible):
+        visible = visible and self.has_document()
+        if visible == self._bookmarks_visible:
+            return
+        self._bookmarks_visible = visible
+        if visible:
+            if self._outline is None:
+                self._outline = BookmarkOutline()
+                self._outline.activated.connect(self.goto_destination)
+                self._editor_layout.insertWidget(0, self._outline)
+            self._tabs.setCurrentIndex(0)
+            self._reload_bookmarks()
+        self._outline.setVisible(visible)
+        self._page_panel.setVisible(self._page_panel_visible and not visible)
+        self.navigation_changed.emit()
+
+    def _reload_bookmarks(self):
+        if self._bookmarks_visible and self._outline_stale and self.has_document():
+            self._outline.load(self._doc.doc)
+            self._outline_stale = False
+
+    def _reset_navigation(self):
+        self._navigation.clear()
+        self._has_page_labels = None
+        self._last_page_label = None
+        self._outline_stale = True
+        self._reload_bookmarks()
+        self.navigation_changed.emit()
+
+    def navigation_position(self):
+        return self._canvas.navigation_position()
+
+    def _record_navigation(self, previous):
+        if self._navigation.record(previous, self.navigation_position()):
+            self.navigation_changed.emit()
+
+    def can_navigate_back(self):
+        return bool(self._navigation.back)
+
+    def can_navigate_forward(self):
+        return bool(self._navigation.forward)
+
+    def navigate_back(self):
+        return self._travel_history(backward=True)
+
+    def navigate_forward(self):
+        return self._travel_history(backward=False)
+
+    def _travel_history(self, *, backward):
+        if not self.has_document():
+            return False
+        position = self._navigation.travel(self.navigation_position(), backward=backward)
+        if position is None:
+            return False
+        self._on_page_selected(position.page, immediate=True)
+        self._canvas.restore_navigation_position(position)
+        self._organizer.reveal_page(position.page)
+        self.navigation_changed.emit()
+        return True
+
+    def jump_to_page(self, page_num: int):
+        self.goto_destination(page_num)
+
+    def goto_destination(self, page_num, point=None, zoom=0):
+        """Navigate to a zero-based page and optional displayed PDF point."""
+        if not self.has_document() or not 0 <= page_num < self.page_count():
+            return False
+        previous = self.navigation_position()
+        self._on_page_selected(page_num, immediate=True)
+        if zoom > 0:
+            self._canvas.set_fit_mode(None)
+            self._canvas.set_view_scale(zoom / self._canvas.raster_scale())
+        if point is not None:
+            self._canvas.center_pdf_destination(point)
         self._organizer.reveal_page(page_num)
+        self._record_navigation(previous)
+        return True
 
     def mark_clean(self):
         """Stop the close path asking about unsaved changes again.
@@ -710,12 +839,11 @@ class DocumentView(QWidget):
         away. Both are stopped and JOINED here, so nothing this view started
         outlives it. See ui/worker.py.
 
-        The OCR QThread is the third one, and it is not managed by
-        `ui/worker.py`: `run_ocr_enhance` parents it directly to this widget
-        (see `core/ocr_worker.py`), so `_shutdown_ocr` has to be called ahead
-        of `deleteLater` reaching it, or Qt destroys a running QThread, which
-        is undefined behaviour in PySide6.
+        OCR has a detached thread and can only apply its result while this
+        view owns the current job. Revoke that ownership before releasing the
+        live PDF.
         """
+        self._canvas.release_page_detail()
         self._shutdown_ocr()
         if self._searcher is not None:
             self._searcher.shutdown()
@@ -728,52 +856,19 @@ class DocumentView(QWidget):
         self._doc.close()
 
     def _shutdown_ocr(self):
-        """Cancel any in-flight "Enhance for Search" pass and wait for it to
-        actually stop, before anything here touches `self._doc` or lets this
-        widget be torn down.
-
-        Two things go wrong without this. `run_ocr_enhance` parents its
-        QThread to this widget, and destroying a QThread while it is still
-        running is undefined behaviour in PySide6 (a plausible crash), so a
-        close that reaches `deleteLater` mid-OCR is not safe. And if the
-        thread instead survives past `self._doc.close()`,
-        `_OcrUiController.on_thread_finished` calls `replace_from_bytes` on
-        the document that was just closed, silently resurrecting it with
-        OCR'd content. Cancelling and waiting HERE, before `clear_document`
-        or `teardown` do anything else, closes both races at once: by the
-        time either goes on to touch `self._doc`, there is no OCR thread left
-        that could still land on it.
-
-        A raw `self._ocr_thread.wait()` would deadlock: `on_worker_finished`
-        is what calls `thread.quit()`, and it only runs once Qt delivers its
-        queued cross-thread connection, which needs THIS (UI) thread's event
-        loop pumped. So this pumps events instead, watching `self._ocr_thread`
-        itself -- cleared by `_on_ocr_finished` only once the result has
-        already been applied (or dropped) -- rather than the QThread's own
-        running state.
-
-        `self._ocr_closing` is what keeps a NORMAL completion, landing while
-        this waits, from doing normal-completion things: `_on_ocr_finished`
-        checks it and skips straight past the canvas/panel refresh and the
-        "Save Now?" prompt, because a document about to be closed has nothing
-        left worth refreshing, and a modal prompt there would freeze this
-        close on a question nobody asked.
-        """
-        if self._ocr_thread is None:
+        """Discard any result for this view and let native OCR finish safely."""
+        if self._ocr_worker is None:
             return
-        self._ocr_closing = True
-        if self._ocr_worker is not None:
-            self._ocr_worker.cancel()
-        deadline = QElapsedTimer()
-        deadline.start()
-        while self._ocr_thread is not None and deadline.elapsed() < SHUTDOWN_WAIT_MS:
-            QApplication.processEvents()
-        if self._ocr_thread is not None:
-            # Should not happen: OCRWorker.run() emits `finished`
-            # unconditionally, cancelled or not. Logged rather than looped
-            # forever, the same trade `BackgroundTask.shutdown` makes for
-            # every other worker in the app.
-            print("OCR thread did not stop on close; abandoning it")
+        self._ocr_job = None
+        self._ocr_worker.cancel()
+        thread = self._ocr_thread
+        if thread is not None:
+            # The detached thread also survives a slow, uncancellable native
+            # call. Its callback cannot touch a closed or newly opened PDF.
+            thread.wait(SHUTDOWN_WAIT_MS)
+        self._ocr_thread = None
+        self._ocr_worker = None
+        QApplication.processEvents()
 
     # ------------------------------------------------------------------
     # File operations
@@ -804,6 +899,7 @@ class DocumentView(QWidget):
         """
         if self._doc.doc:
             return False
+        ocr_stamp = ocr_file_stamp(path)
         if not self._load_document(path):
             if self._open_cancelled or self._open_error_reported:
                 # Either the user cancelled the read, in which case there is
@@ -823,10 +919,12 @@ class DocumentView(QWidget):
                     self.window(), "Error",
                     self._doc.last_open_error or f"Could not open:\n{path}")
                 return False
+        self._ocr_file_stamp = ocr_stamp
+        self._doc.detail_file_stamp = (os.path.abspath(ocr_stamp[0]), *ocr_stamp[1:]) if ocr_stamp else None
         self._reset_revisions()       # freshly opened, in sync with disk
         self._canvas.set_document(self._doc)
-        self._page_panel.set_document(self._doc)
         self._current_page = 0
+        self._reset_navigation()
         # Stale search hits reference the previous document's pages.
         self._search_hits = []
         self._search_index = -1
@@ -834,10 +932,8 @@ class DocumentView(QWidget):
         self._invalidate_search_source()
         # A freshly opened file may carry an editable model to restore.
         self._load_saved_annotations()
-        # Always rebuild the panel thumbnails from a markup-baked clone after open.
-        # _load_saved_annotations already does this when it restores a model, but a
-        # file with baked markup and no model (or none to restore) still needs the
-        # panel re-rendered so it matches the page rather than the pre-strip doc.
+        # Populate the panel after loading markup so visible thumbnails only
+        # render once, from the source that will actually be displayed.
         self._refresh_panel_thumbnails()
         self._apply_default_fit()
         self._update_status()
@@ -1033,8 +1129,8 @@ class DocumentView(QWidget):
             return
         self._doc.adopt(merged)       # untitled: first save goes to Save As
         self._canvas.set_document(self._doc)
-        self._page_panel.set_document(self._doc)
         self._current_page = 0
+        self._reset_navigation()
         self._search_hits = []
         self._search_index = -1
         self._search_term = None
@@ -1127,7 +1223,10 @@ class DocumentView(QWidget):
         self._close_panel_render()
         self._search_bar.hide()
         self._on_search_closed()
+        self.set_bookmarks_visible(False)
         self._doc.close()
+        self._reset_navigation()
+        self._ocr_file_stamp = None
         self._reset_revisions()
         self._canvas.set_document(self._doc)
         self._page_panel.set_document(self._doc)
@@ -1154,6 +1253,7 @@ class DocumentView(QWidget):
         self._forced_dirty = False
         self._saved_rev = self._rev
         self._dirty = False
+        self._ocr_file_stamp = ocr_file_stamp(self._doc.path)
         # The file on disk is the document again, so the search thread can go
         # back to reading it rather than a serialised copy.
         self._invalidate_search_source()
@@ -1261,112 +1361,124 @@ class DocumentView(QWidget):
         from the one they opened. The title and the tab label both follow the
         path, so both are re-read here.
         """
+        if self._doc.last_save_recovered and self._doc.is_open():
+            self._after_successful_save(f"Saved recovery copy to {self._doc.path}")
         QMessageBox.critical(
             self.window(), "Save Error",
             self._doc.last_save_error or "Could not save the PDF.")
         self.title_changed.emit()
         self._update_status()
 
-    def enhance_for_search(self):
-        """Run OCR once, on demand, over every page that doesn't already have
-        an extractable text layer, so scanned/image-only pages become
-        searchable. Runs on a background thread with a progress dialog; the
-        normal editing UI stays responsive and untouched while it runs.
-        """
-        if not self._doc.doc:
+    def choose_ocr_scope(self):
+        """Choose pages and language from the File menu or Find."""
+        if not self._doc.is_open():
             QMessageBox.warning(self.window(), "No PDF", "Open a PDF first.")
             return
         if self._ocr_thread is not None:
-            QMessageBox.information(self.window(), "OCR In Progress",
-                                    "Already enhancing this document.")
+            self._update_status("OCR is already running for this PDF.")
             return
+        selection = sorted(set(self.selected_page_rows()))
+        dialog = OcrOptionsDialog(self._current_page, selection, self.window())
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self.enhance_for_search(dialog.pages.currentData(),
+                                    language=dialog.languages.currentData())
 
-        # Bake current edits into the live doc first (same as a normal save)
-        # so OCR runs against the up-to-date page content, not stale markup.
-        self._flush_annotations()
+    def enhance_for_search(self, page_nums=None, *, language="eng"):
+        if not self._doc.is_open():
+            QMessageBox.warning(self.window(), "No PDF", "Open a PDF first.")
+            return
+        if self._ocr_thread is not None:
+            self._update_status("OCR is already running for this PDF.")
+            return
+        if page_nums is not None:
+            page_nums = tuple(sorted({page for page in page_nums if 0 <= page < self.page_count()}))
+            if not page_nums:
+                return
 
-        # A fresh run, not one a previous close cut short: it deserves the
-        # normal completion (canvas refresh, "Save Now?") if it finishes on
-        # its own. See `_shutdown_ocr`.
-        self._ocr_closing = False
-        self.status_message.emit("Enhancing for search (OCR)…")
-        self._ocr_thread, self._ocr_worker = run_ocr_enhance(
-            self, self._doc, self._on_ocr_finished
-        )
+        # A clean document can be opened directly in the worker. Unsaved edits
+        # and authorized encrypted documents need a private in-memory snapshot.
+        source_path = None
+        if (self._ocr_file_stamp and not self.is_dirty() and not self._doc.is_encrypted()
+                and ocr_file_stamp(self._doc.path) == self._ocr_file_stamp):
+            source_path = self._doc.path
 
-    def _on_ocr_finished(self, ocred_count: int, cancelled: bool, errors: list):
+        job = self._ocr_job = object()
+        revision = self._rev
+        token = self._search_source_token
+        stamp = self._ocr_file_stamp
+
+        def can_apply():
+            if self._ocr_job is not job or token != self._search_source_token or revision != self._rev:
+                return False
+            return not source_path or ocr_file_stamp(source_path) == stamp
+
+        def on_done(result):
+            if self._ocr_job is job:
+                self._on_ocr_finished(result, language)
+
+        self._update_status("Enhancing for search…")
+        try:
+            self._ocr_thread, self._ocr_worker = run_ocr_enhance(
+                self, self._doc, on_done, page_nums=page_nums, language=language,
+                source_path=source_path, can_apply=can_apply,
+            )
+        except Exception as exc:
+            total = self.page_count() if page_nums is None else len(page_nums)
+            self._on_ocr_finished(OcrResult(total, errors=((-1, str(exc)),)), language)
+
+    def _on_ocr_finished(self, result: OcrResult, language: str):
         self._ocr_thread = None
         self._ocr_worker = None
-        if self._ocr_closing:
-            # `_shutdown_ocr` cancelled this pass and is waiting, right now,
-            # for exactly this callback so it can go on to close the
-            # document. That document is going away regardless of what OCR
-            # produced, so there is no canvas or panel left worth refreshing,
-            # and the "Save Now?" prompt below is a modal dialog: showing it
-            # here would freeze the close on a question nobody asked, in the
-            # middle of a close that already answered a bigger one. Nothing
-            # further to do.
+        self._ocr_job = None
+        if result.stale:
+            message = "The PDF changed during OCR. Run OCR again on the current version."
+            self._update_status(message)
+            if not result.cancelled:
+                QMessageBox.warning(self.window(), "OCR Result Discarded", message)
             return
-        # The OCR pass ran on a private copy and the finished file has just
-        # replaced this document's content (see core/ocr_worker.py), so every
-        # cached render is stale and the panel/current page must be redrawn
-        # from the new (now-searchable) page content.
-        self._doc.invalidate_render_cache()
-        self._invalidate_search_source()
-        self._canvas.reload_current_page()
-        self._refresh_panel_thumbnails()
-        self._page_panel.set_current_page(self._current_page)
-
-        if cancelled:
-            self._update_status(f"OCR cancelled: {ocred_count} page(s) enhanced before stopping")
-        elif errors and ocred_count == 0:
-            self._update_status("OCR failed (no pages enhanced)")
-        elif ocred_count == 0:
-            self._update_status("OCR: no pages needed enhancing (already searchable)")
-        else:
-            self._update_status(f"OCR: enhanced {ocred_count} page(s) for search")
-
-        # Surface real failures instead of burying them in the console. The
-        # big one in the field: no Tesseract language data on the machine.
-        if errors and not cancelled:
-            first = errors[0][1]
-            if "tesseract" in first.lower() or "tessdata" in first.lower():
-                detail = ("OCR needs the Tesseract language data, which was not "
-                          "found on this computer.\n\nInstall Tesseract-OCR (UB "
-                          "Mannheim build) or set the TESSDATA_PREFIX environment "
-                          "variable, then try again.")
-            else:
-                detail = f"First error: {first}"
-            QMessageBox.warning(
-                self.window(), "OCR Problem",
-                f"OCR failed on {len(errors)} page(s). {ocred_count} page(s) "
-                f"were enhanced.\n\n{detail}",
-            )
-
-        if ocred_count:
+        if result.enhanced:
+            self._canvas.clear_text_selection()
+            self._canvas._forget_page_words()
             self._mark_dirty()
-            # In-app verification: per-page text layer check, so the user gets
-            # proof the document is now searchable (plus Ctrl+F to try it).
-            counts = self._doc.text_layer_report()
-            no_text = [i + 1 for i, c in enumerate(counts) if c == 0]
-            if no_text:
-                shown = ", ".join(str(p) for p in no_text[:15])
-                more = "…" if len(no_text) > 15 else ""
-                verify = (f"Text layer check: {len(counts) - len(no_text)} of "
-                          f"{len(counts)} pages searchable. Still no text on "
-                          f"page(s) {shown}{more}.")
-            else:
-                verify = (f"Text layer check: all {len(counts)} pages now carry "
-                          f"searchable text ({sum(counts)} characters total). "
-                          f"Try it with Ctrl+F.")
-            reply = QMessageBox.question(
-                self.window(), "Save Now?",
-                f"Enhanced {ocred_count} page(s) for search.\n\n{verify}\n\nSave now?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                self.save_pdf()
+
+        status = (f"OCR · {result.enhanced} enhanced · {result.skipped} skipped · "
+                  f"{len(result.failed_pages)} failed")
+        if result.unchecked:
+            status += f" · {result.unchecked} unchecked"
+        if result.cancelled:
+            status += " (stopped)"
+        if result.enhanced:
+            status += " · Save to keep the text"
+        self._update_status(status)
+
+        if result.errors and not result.cancelled:
+            self._show_ocr_failures(result, language, status)
+
+    def _show_ocr_failures(self, result: OcrResult, language: str, status: str):
+        # Capture the revision after applying any successful pages. A retry may
+        # only target the failed page numbers while they still mean the same thing.
+        doc = self._doc.doc
+        token, revision = self._search_source_token, self._rev
+        dialog = QMessageBox(self.window())
+        dialog.setWindowTitle("OCR Results")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(status)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        report = [f"Page {page + 1}. {error}" if page >= 0 else error
+                  for page, error in result.errors]
+        dialog.setInformativeText(report[0])
+        if len(report) > 1:
+            dialog.setDetailedText("\n".join(report))
+
+        retry = None
+        if result.failed_pages:
+            retry = dialog.addButton("Retry failed pages", QMessageBox.ButtonRole.ActionRole)
+        close = dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.setDefaultButton(close)
+        dialog.exec()
+        if (retry is not None and dialog.clickedButton() == retry and self._doc.doc is doc
+                and token == self._search_source_token and revision == self._rev):
+            self.enhance_for_search(result.failed_pages, language=language)
 
     # ------------------------------------------------------------------
     # Text search (Ctrl+F)
@@ -1405,6 +1517,7 @@ class DocumentView(QWidget):
         if self._searcher is None:
             self._searcher = DocumentSearcher(owner=self)
             self._searcher.progressed.connect(self._on_search_progress)
+            self._searcher.first_matches.connect(self._on_first_search_matches)
             self._searcher.results_ready.connect(self._on_search_results)
             self._searcher.failed.connect(self._on_search_failed)
             self._search_source_sent = None
@@ -1438,20 +1551,27 @@ class DocumentView(QWidget):
                 and not self._doc.is_encrypted()):
             searcher.set_source("path", path, token)
         else:
-            searcher.set_source("bytes", self._doc.doc.tobytes(), token)
+            searcher.set_source("bytes", self._doc.worker_snapshot_bytes(), token)
         self._search_source_sent = token
 
     def _invalidate_search_source(self):
         """The document changed, so the search thread's copy is stale.
 
-        Called from every place that swaps or edits the live document. Bumping
-        the token is enough: the copy is rebuilt on the next search rather than
-        now, so an edit does not pay for a search nobody has asked for.
+        Invalidate the installed hits as well as any work still in flight.
+        Rebuilding the copy waits until the next search.
         """
         self._search_source_token += 1
-        if self._searcher is not None:
-            self._searcher.cancel()
-            self._search_pending_step = None
+        self._search_timer.stop()
+        self._cancel_search()
+        self._clear_search_results()
+        if self._search_bar.isVisible() and self._search_bar.term().strip():
+            self._search_bar.set_count_text("Press Enter to refresh")
+
+    def _clear_search_results(self):
+        self._search_term = None
+        self._search_hits = []
+        self._search_index = -1
+        self._canvas.clear_search_hits()
 
     def _cancel_search(self):
         """Stop whatever is in flight. Nothing more is delivered for it."""
@@ -1467,24 +1587,23 @@ class DocumentView(QWidget):
         """
         searcher = self._ensure_searcher()
         self._search_pending_step = step
+        self._search_start_page = self._current_page
+        self._clear_search_results()
         self._search_bar.set_count_text("Searching…")
-        searcher.search(term)
+        searcher.search(term, start_page=self._search_start_page)
 
     def _on_search_term_changed(self, term: str):
         # Invalidate cached hits on every edit. Search-as-you-type kicks in
         # from the SECOND character (debounced); a single character would
         # light up half the document, so it only searches on Enter.
-        self._search_term = None
+        self._cancel_search()
+        self._clear_search_results()
+        self._search_bar.set_count_text("")
         term = term.strip()
         if len(term) >= 2:
             self._search_timer.start()   # restart: debounce while typing
             return
         self._search_timer.stop()
-        self._cancel_search()
-        self._search_hits = []
-        self._search_index = -1
-        self._search_bar.set_count_text("")
-        self._canvas.clear_search_hits()
 
     def _run_live_search(self):
         """Debounce landing: search the typed term and jump to the first hit
@@ -1503,7 +1622,16 @@ class DocumentView(QWidget):
         """
         if not self._search_bar.isVisible() or total <= 1:
             return
-        self._search_bar.set_count_text(f"Searching… page {done + 1} of {total}")
+        prefix = "Match found. " if self._search_hits else ""
+        self._search_bar.set_count_text(f"{prefix}Searching {done + 1} of {total} pages…")
+
+    def _on_first_search_matches(self, term: str, hits: list):
+        if (not self._search_bar.isVisible() or term != self._search_bar.term().strip()
+                or self._search_pending_step == -1):
+            return
+        self._search_hits = hits
+        self._search_index = 0
+        self._goto_current_hit(count_complete=False)
 
     def _on_search_results(self, term: str, hits: list):
         """Hits from the search thread, already checked as not stale."""
@@ -1522,7 +1650,7 @@ class DocumentView(QWidget):
         # Land on the first hit at or after the current page, which is the rule
         # a live search and an Enter have always shared.
         start = next((i for i, (pn, _) in enumerate(hits)
-                      if pn >= self._current_page), 0)
+                      if pn >= self._search_start_page), 0)
         self._search_index = start if (step is None or step >= 0) \
             else (start - 1) % n
         self._goto_current_hit()
@@ -1531,6 +1659,7 @@ class DocumentView(QWidget):
         """A search that blew up says so. It used to `print` into a windowed
         build with no console, which is the same as saying nothing."""
         self._search_pending_step = None
+        self._clear_search_results()
         self._search_bar.set_count_text("Search failed")
         report_task_error(self.window(), "Search Error",
                           f"The search could not be finished.\n\n{message}",
@@ -1546,7 +1675,10 @@ class DocumentView(QWidget):
         if term != self._search_term:
             # No hits for this term yet. Ask for them, and remember which way
             # the user wanted to go when they arrive.
-            self._start_search(term, step=delta)
+            if self._searcher is not None and self._searcher.pending_term() == term:
+                self._search_pending_step = delta
+            else:
+                self._start_search(term, step=delta)
             return
         if not self._search_hits:
             return
@@ -1560,18 +1692,18 @@ class DocumentView(QWidget):
             self._search_index = (self._search_index + delta) % n
         self._goto_current_hit()
 
-    def _goto_current_hit(self):
+    def _goto_current_hit(self, count_complete: bool = True):
         """Update the counter and bring the active hit into view."""
+        previous = self.navigation_position()
         n = len(self._search_hits)
-        self._search_bar.set_count_text(f"{self._search_index + 1} of {n} matches")
+        self._search_bar.set_count_text(f"{self._search_index + 1} of {n} matches"
+                                        if count_complete else "Match found. Searching…")
         page, _ = self._search_hits[self._search_index]
         if page != self._current_page:
-            self._current_page = page
-            self._canvas.set_page(page, immediate=True)   # loads + emits page_loaded
-            self._page_panel.set_current_page(page)
-            self._update_status()
+            self._on_page_selected(page, immediate=True)
         else:
             self._apply_search_highlights()
+        self._record_navigation(previous)
 
     def _apply_search_highlights(self):
         """Paint every hit on the current page; emphasise the active one."""
@@ -1592,10 +1724,7 @@ class DocumentView(QWidget):
     def _on_search_closed(self):
         self._search_timer.stop()
         self._cancel_search()
-        self._search_hits = []
-        self._search_index = -1
-        self._search_term = None
-        self._canvas.clear_search_hits()
+        self._clear_search_results()
         self._canvas.setFocus()
 
     def delete_key(self):
@@ -1772,6 +1901,8 @@ class DocumentView(QWidget):
         self._sync_dirty()
         self._invalidate_search_source()
         self._current_page = self._canvas.current_page()
+        # Rotation, undo and redo can all change what a saved page/scroll refers to.
+        self._reset_navigation()
         select = self._pending_page_selection
         self._pending_page_selection = None
         self._refresh_panel_thumbnails(current_page=self._current_page, select=select)
@@ -1826,6 +1957,7 @@ class DocumentView(QWidget):
     # ------------------------------------------------------------------
 
     def _on_tab_changed(self, index: int):
+        self.highlight_availability_changed.emit()
         if index == 1:  # Organizer tab: (re)load a fresh, current snapshot of the pages
             self._refresh_organizer()
 
@@ -1978,27 +2110,25 @@ class DocumentView(QWidget):
             self._doc.delete_tagged_annotations(pn)
 
     def _load_saved_annotations(self):
-        """If the opened PDF carries our embedded model, rebuild editable objects.
-
-        The baked markup is stripped first so reconstructed items don't render on
-        top of it; it is re-baked on the next save.
-        """
+        """Restore editable markup before removing its native appearances."""
         model = self._doc.read_annotation_model()
-        if not model:
+        if model is None:
+            return
+        if not self._canvas.load_annotation_model(model):
+            self._doc.retain_native_annotations()
             return
         for pn in range(self._doc.page_count()):
             self._doc.delete_tagged_annotations(pn)
-        self._canvas.load_annotation_model(model)
         self._canvas.reload_current_page()
         # (The caller, open_path, rebuilds the left-panel thumbnails from a clone
         # with these restored overlays baked in, so pages that aren't the current
         # one don't keep showing now-stripped squares, or miss restored ones.)
 
-    def _on_page_selected(self, page_num: int):
+    def _on_page_selected(self, page_num: int, *, immediate=False):
         if page_num == self._current_page and self._doc.doc:
             return
         self._current_page = page_num
-        self._canvas.set_page(page_num)
+        self._canvas.set_page(page_num, immediate=immediate)
         self._page_panel.set_current_page(page_num)
         self._update_status()
 
@@ -2034,9 +2164,9 @@ class DocumentView(QWidget):
     def _update_status(self, extra: str = ""):
         self._update_title()
         if self._doc.doc:
-            name = self._doc.path or "Untitled"
-            base = f"{name}  |  page {self._current_page + 1} of {self._doc.page_count()}"
-            self.status_message.emit(f"{base}  {extra}".strip())
+            page = f"page {self._current_page + 1} of {self._doc.page_count()}"
+            message = extra or self.document_name() or "Untitled"
+            self.status_message.emit(f"{message}  ·  {page}")
         else:
             self.status_message.emit(extra or "Open a PDF to start  (Ctrl+O)")
         # The page box is in the status bar, so the window drives it; it reads

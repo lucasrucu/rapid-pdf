@@ -42,7 +42,7 @@ from core.page_ops import (
     shift_map_after_reorder,
 )
 from ui.canvas import (
-    ImageAnnotationItem, LineAnnotationItem, TextAnnotationItem,
+    ImageAnnotationItem, LineAnnotationItem, TextAnnotationItem, TextHighlightItem,
     geometry_restore, geometry_snapshot,
 )
 
@@ -441,7 +441,17 @@ def _rotate_item(item, delta: int, width: float, height: float):
     upright content and neither can draw itself rotated, so they travel by
     their centre and keep the size and orientation they had.
     """
-    if isinstance(item, LineAnnotationItem):
+    if isinstance(item, TextHighlightItem):
+        quads = []
+        for quad in item.quads:
+            turned = []
+            for point in quad:
+                scene_point = item.mapToScene(point)
+                turned.append(QPointF(*rotate_point(scene_point.x(), scene_point.y(), delta, width, height)))
+            quads.append(turned)
+        item.setPos(QPointF())
+        item.set_quads(quads)
+    elif isinstance(item, LineAnnotationItem):
         line = item.line()
         p1 = item.mapToScene(line.p1())
         p2 = item.mapToScene(line.p2())

@@ -21,6 +21,7 @@ import pytest
 
 from PySide6.QtCore import QPoint, QRectF, Qt
 from PySide6.QtGui import QColor, QUndoCommand
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core.page_ops import move_rows
@@ -629,3 +630,53 @@ def test_a_dropped_redo_branch_retires_the_save_marker(qt_app):
     stack.undo()
     stack.push(Cmd(view))          # the redo branch above is thrown away here
     assert view.dropped == 1
+
+
+def test_merged_nudges_revert_cleanly_and_respect_save(win):
+    canvas = win.view._canvas
+    item = _highlight_page(win, 0)
+    item.setSelected(True)
+    assert win.save_pdf()
+    original = item.pos()
+
+    for _ in range(3):
+        QTest.keyClick(canvas, Qt.Key.Key_Right)
+    assert win.view.is_dirty()
+    assert _stack(win).count() == 2
+    _stack(win).undo()
+    assert item.pos() == original
+    assert not win.view.is_dirty()
+
+    _stack(win).redo()
+    assert win.save_pdf()
+    saved = item.pos()
+    QTest.keyClick(canvas, Qt.Key.Key_Right)
+    assert item.pos() != saved
+    _stack(win).undo()
+    assert item.pos() == saved
+    assert not win.view.is_dirty()
+
+
+def test_layer_order_undo_and_reopen(win, pdf_path):
+    canvas = win.view._canvas
+    behind = _highlight_page(win, 0)
+    behind.text = "behind"
+    front = _highlight_page(win, 0)
+    front.text = "front"
+    assert win.save_pdf()
+    behind.setSelected(True)
+    canvas.bring_to_front()
+    assert win.view.is_dirty()
+    assert [a["text"] for a in canvas.get_all_annotation_dicts(0)] == ["front", "behind"]
+
+    _stack(win).undo()
+    assert not win.view.is_dirty()
+    assert [a["text"] for a in canvas.get_all_annotation_dicts(0)] == ["behind", "front"]
+
+    _stack(win).redo()
+    assert win.save_pdf()
+    with fitz.open(pdf_path) as saved:
+        assert [a.info["content"] for a in saved[0].annots()] == ["front", "behind"]
+    assert win.view.close_document()
+    assert win.view.open_path(pdf_path)
+    assert [a["text"] for a in canvas.get_all_annotation_dicts(0)] == ["front", "behind"]

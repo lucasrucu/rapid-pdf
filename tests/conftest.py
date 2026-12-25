@@ -13,6 +13,25 @@ import pytest
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _keep_qt_application_alive():
+    """Use one QApplication while queued Qt signals and workers drain."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    yield app
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.fixture(autouse=True)
+def _no_background_release_poll(monkeypatch):
+    """Window fixtures exercise the editor without scheduling network workers."""
+    from ui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_should_check_for_updates", lambda self: False)
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _settings_off_the_real_file(tmp_path_factory):
     """Every test runs against a throwaway settings file.
 

@@ -1,12 +1,12 @@
 # Rapid PDF
 
-A fast, focused desktop PDF editor for page management and visual markup. OCR when you ask for it, never on open. No wait.
+A Windows desktop PDF editor for drawing review, page management, and markup. [Download Rapid PDF](https://rapidpdf.qori.land/).
 
 Free software under the [GNU AGPL-3.0](LICENSE). Source: [github.com/lucasrucu/rapid-pdf](https://github.com/lucasrucu/rapid-pdf).
 
 ## What it is
 
-Acrobat runs OCR and form-field detection every time it opens a file, which makes large technical PDFs slow to work with. Rapid PDF opens the file and nothing else, then does the two things that matter for field work, reorganizing pages and adding markup, instantly. Open an A1 engineering drawing, move or delete pages, drop highlights and shapes, and save, all without the wait. OCR is still there when a scan needs to be searchable, but it runs only when you pick it off the File menu.
+Open an A1 engineering drawing, reorganize pages, and add markup. Rapid PDF renders the page you're using and loads thumbnails near the viewport. Run OCR from the File menu or Find when a scan needs to be searchable.
 
 Built in Python with PySide6 (Qt6) and PyMuPDF. Tabs in the title bar, several windows, light and dark, Windows-first.
 
@@ -16,20 +16,34 @@ Built in Python with PySide6 (Qt6) and PyMuPDF. Tabs in the title bar, several w
 - **Several windows**: `Ctrl+Shift+N` for a new one, or drag a tab off the bar and it tears into a window that appears under the cursor and follows it. Drop it on another window's tab bar to dock it there.
 - **Pages between tabs**: drag a page out of one document's thumbnail strip or Organizer and into another's in the same window, `Ctrl` at the drop to copy instead of move. One undoable action across both documents, with unsaved markup carried along.
 - **Session restore**: optionally reopen the windows and tabs you had open last time, with each document read when you first look at it rather than all at once. Off by default, under Startup in Preferences.
-- **Page sharpness that follows the page**: A4 and Letter render at 3.0, A3 at 2.0, and A2, A1 and A0 stay at 1.5, because raster cost is quadratic in scale and a sharp A1 costs around four times the memory on the most expensive page the app ever draws. Small scanned text is readable without the drawings getting slower. Override it under View in Preferences: Automatic, Standard, Sharp or Sharpest, applied to documents you open afterwards.
-- **Find, and OCR on demand**: `Ctrl+F` searches the document. `File > Enhance for Search (OCR)…` adds a text layer to the pages that lack one, when you ask and not before, which is why opening a file is instant in the first place.
+- **Page sharpness that follows the page**: Automatic adjusts raster resolution for each page. Small pages stay sharp, and an A1 drawing in the same file keeps the lower raster cost of a large sheet. Choose Automatic, Standard, Sharp, or Sharpest under View in Preferences. The choice applies to files opened afterwards.
+- **Find and on-demand OCR**: `Ctrl+F` shows matches as the document is searched. Choose **OCR…** in Find or **File → Enhance for Search (OCR)…** to add searchable text to the current page, a selection, or the whole PDF. The original page graphics, links, and annotations stay in place. Save to retain the new text layer.
 - **Opens how you expect**: drop a PDF on a window and it opens as a tab there, `Ctrl+O` opens several at once, and selecting a few in Explorer and picking Combine with Rapid PDF merges them.
-- **Getting around**: pan with `H`, by holding `Space`, or with a middle-button drag, and four icon buttons in the status bar for fit page, fit width, fit height and 100%. Type a page number into the box at the right of the status bar and press Enter to land on it.
+- **Drawing review**: deep zoom sharpens the visible area after motion settles. Jump by bookmark, page label, or internal PDF link. Back and Forward restore the page, zoom, and scroll position.
 - **Preferences** (`Ctrl+,`): startup, closing, theme, where file dialogs open, the page panel, the default fit and page sharpness, on one page, kept in `%LOCALAPPDATA%\Rapid PDF\settings.json`.
 - **Page manager**: open, combine, reorder, delete, and add pages, from the Editor's left thumbnail strip or the full Organizer grid. Shift/ctrl to select several, drag to move them, Delete to remove them, Ctrl+Z to take it back.
-- **Markup tools**: highlight, rectangle, and line annotations with an Office-style color picker, opacity presets, and line weights.
+- **Markup tools**: Rectangle, Line, Arrow, Text, and selectable text highlights. Use the collapsible Properties panel to adjust fill, stroke, opacity, and labels. `F1` opens the searchable shortcut reference.
 - **Object editing**: select, move, resize with 8-point handles, Ctrl+drag to duplicate, marquee group-select, copy/paste, and full undo/redo.
 - **Embedded-image lift**: grab an image baked into the page and move or resize it like any other object, with no white hole left behind.
 - **Text in shapes**: double-click any shape to add auto-fitting text.
-- **Faithful saves**: markup is written as PDF-spec annotation objects on top of the original page. Nothing is re-encoded, resized, or clipped, and existing annotations are preserved.
+- **PDF markup**: Saved rectangles, lines, and text use native PDF annotations. Pasted or lifted images are written into the page content. If an in-place write is blocked, RapidPDF identifies the recovery PDF containing the edits.
 - **Editable round-trip**: a document saved by rapid-pdf reopens with its objects still movable and editable (the model travels embedded in the PDF).
 
 ## Quickstart
+
+### Review a drawing set
+
+1. Open the PDF, then zoom in on the detail. The visible area sharpens after
+   the zoom or pan gesture settles.
+2. Open **View → Bookmarks** for the PDF outline. Use `Ctrl+G` to enter a page
+   number or a PDF page label. Use `Alt+Left` and `Alt+Right` to retrace views.
+3. Select text and press `Ctrl+Shift+H` to highlight it. Press `A` to draw an
+   arrow that points to a detail. Use **Style presets** in Properties to reuse
+   a named style.
+4. Use **OCR…** in Find to choose the page scope and English, Spanish, or both.
+   Save after OCR to keep the searchable text layer.
+
+### Run from source
 
 ```bash
 pip install -r requirements.txt

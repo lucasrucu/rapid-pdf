@@ -1,228 +1,139 @@
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton,
-    QLabel, QColorDialog, QFrame, QComboBox, QToolButton, QMenu,
-    QWidgetAction, QSizePolicy,
+    QAbstractSpinBox, QButtonGroup, QColorDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
+    QMenu, QScrollArea, QSizePolicy, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
-from PySide6.QtCore import Signal, Qt, QSize
-from PySide6.QtGui import QColor, QPixmap, QIcon, QPainter, QPen, QIntValidator
 
-from ui.theme import themed_icon, LIGHT
+from ui.markup_presets import StylePresetsButton
+from ui.shortcuts import TOOL_SHORTCUTS
+from ui.theme import LIGHT, themed_icon
 
 
-PRESETS = [
-    QColor(255, 255, 0),    # Yellow
-    QColor(0, 230, 0),      # Green
-    QColor(0, 200, 255),    # Cyan
-    QColor(255, 130, 0),    # Orange
-    QColor(255, 80, 80),    # Red
-    QColor(180, 90, 255),   # Purple
-    QColor(255, 255, 255),  # White
-    QColor(0, 0, 0),        # Black
-]
-
-# qtawesome glyph ids for each tool (graceful empty-icon fallback if not installed).
-_TOOL_ICONS = {
-    "select": "mdi6.cursor-default-outline",
-    "pan":    "mdi6.hand-back-right-outline",
-    "rect":   "mdi6.rectangle-outline",
-    "line":   "mdi6.vector-line",
-    "text":   "mdi6.format-text",
+COLORS = (
+    ("Yellow", "#ffff00"), ("Green", "#00e600"), ("Cyan", "#00c8ff"),
+    ("Orange", "#ff8200"), ("Red", "#ff5050"), ("Purple", "#b45aff"),
+    ("White", "#ffffff"), ("Black", "#000000"),
+)
+COLOR_NAMES = {code: name for name, code in COLORS}
+TOOL_ICONS = {
+    "select": "mdi6.cursor-default-outline", "pan": "mdi6.hand-back-right-outline",
+    "rect": "mdi6.rectangle-outline", "line": "mdi6.vector-line",
+    "arrow": "mdi6.arrow-top-right", "text": "mdi6.format-text",
+}
+STYLE_FIELDS = {
+    "rect": {"fill", "stroke", "weight", "opacity", "font", "label"},
+    "line": {"stroke", "weight", "opacity"},
+    "arrow": {"stroke", "weight", "opacity"},
+    "text": {"font", "label"},
+    "highlight": {"stroke", "opacity", "font", "label"},
+    "text_highlight": {"stroke", "opacity"},
+}
+TOOL_HINTS = {
+    "select": "Drag over text, then press Ctrl+Shift+H to highlight.",
+    "pan": "Drag to pan. Hold Space to pan from any tool.",
+    "rect": "Drag to draw. Hold Shift for a square.",
+    "line": "Drag to draw. Hold Shift for a horizontal or vertical line.",
+    "arrow": "Drag from tail to tip. Hold Shift to align the arrow.",
+    "text": "Click the page to place a text box.",
 }
 
 
-def _swatch_pixmap(color: QColor, size: int, none: bool, border: str) -> QPixmap:
-    """A small rounded chip used as the face icon of a color dropdown.
-
-    `border` is themed, so the caller passes it rather than this defaulting to
-    a literal. The red diagonal on a "no color" chip is deliberately NOT themed:
-    it is a signifier like a no-entry sign, not a surface."""
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    if none:
-        # White chip with a red diagonal = "no color".
-        p.setBrush(QColor(255, 255, 255))
-        p.setPen(QPen(QColor(border)))
-        p.drawRoundedRect(0, 0, size - 1, size - 1, 3, 3)
-        p.setPen(QPen(QColor(0xd0, 0x40, 0x40), 2))
-        p.drawLine(2, size - 3, size - 3, 2)
-    else:
-        p.setBrush(QColor(color))
-        p.setPen(QPen(QColor(border)))
-        p.drawRoundedRect(0, 0, size - 1, size - 1, 3, 3)
-    p.end()
-    return pm
+def _swatch(color: QColor, border: str, *, empty=False, mixed=False) -> QIcon:
+    pixmap = QPixmap(16, 16)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(border)))
+    if not empty and not mixed:
+        painter.setBrush(color)
+    painter.drawRoundedRect(1, 1, 13, 13, 3, 3)
+    if empty:
+        painter.setPen(QPen(QColor("#d04040"), 2))
+        painter.drawLine(4, 12, 12, 4)
+    elif mixed:
+        painter.drawLine(4, 8, 12, 8)
+    painter.end()
+    return QIcon(pixmap)
 
 
 class ColorToolButton(QToolButton):
-    """An Office-style dropdown: a labeled button whose menu offers a color grid,
-    a recent-colors row, an optional 'None' choice, and (for lines) stroke widths."""
-
     color_changed = Signal(QColor)
-    cleared = Signal()              # the 'None' choice (fill removed)
-    width_changed = Signal(float)
+    cleared = Signal()
 
-    def __init__(self, label: str, *, allow_none: bool = False, none_label: str = "None",
-                 show_width: bool = False, recents_getter=None, parent=None):
-        super().__init__(parent)
+    def __init__(self, label, recents, *, none_label=None):
+        super().__init__()
         self._label = label
-        self._allow_none = allow_none
+        self._recents = recents
         self._none_label = none_label
-        self._show_width = show_width
-        self._recents_getter = recents_getter or (lambda: [])
-        self._color = QColor(0, 0, 0)
-        self._is_none = False
-        self._width = 2.0
-        # Themed by apply_palette(); the LIGHT defaults only cover construction,
-        # which happens before the first apply_palette lands.
-        self._chip_border = LIGHT.border_strong
-        self._caption_color = LIGHT.text_faint
-        self._accent = LIGHT.accent
-
-        self.setText(f"  {label}")
+        self._show_none = bool(none_label)
+        self._color = None
+        self._empty = False
+        self._border = LIGHT.border_strong
+        self.setObjectName("styleColor")
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.setFixedHeight(28)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
         self._menu = QMenu(self)
         self._menu.aboutToShow.connect(self._rebuild_menu)
         self.setMenu(self._menu)
-        self._refresh_face()
+        self.set_state(None)
 
-    # -- public display setters (no signals) ---------------------------------
+    def set_state(self, color, *, empty=False, show_none=None, label=None):
+        if label is not None:
+            self._label = label
+        self._color = color
+        self._empty = empty
+        if show_none is not None:
+            self._show_none = show_none
+        if empty:
+            state = self._none_label
+        elif color is None:
+            state = "Mixed"
+        else:
+            state = COLOR_NAMES.get(color.name(), color.name().upper())
+        self.setText(state)
+        self.setAccessibleName(self._label)
+        self.setAccessibleDescription(state)
+        self.setToolTip(f"{self._label}: {state}")
+        self._update_icon()
 
-    def set_current_color(self, color: QColor):
-        self._color = QColor(color)
-        self._is_none = False
-        self._refresh_face()
-
-    def set_none(self):
-        self._is_none = True
-        self._refresh_face()
-
-    def set_width(self, w: float):
-        self._width = float(w)
+    def _update_icon(self):
+        self.setIcon(_swatch(self._color, self._border, empty=self._empty,
+                             mixed=self._color is None and not self._empty))
 
     def apply_palette(self, palette):
-        """Theme the chip border, the menu captions and the swatch hover ring."""
-        self._chip_border = palette.border_strong
-        self._caption_color = palette.text_faint
-        self._accent = palette.accent
-        self._refresh_face()
+        self._border = palette.border_strong
+        self._update_icon()
 
-    def _refresh_face(self):
-        self.setIcon(QIcon(_swatch_pixmap(
-            self._color, 16, none=self._is_none, border=self._chip_border)))
-
-    # -- menu ----------------------------------------------------------------
+    def _add_color(self, name, color):
+        action = self._menu.addAction(_swatch(color, self._border), name)
+        action.setCheckable(True)
+        action.setChecked(color == self._color and not self._empty)
+        action.triggered.connect(lambda _checked, chosen=color: self.color_changed.emit(chosen))
 
     def _rebuild_menu(self):
-        m = self._menu
-        m.clear()
+        self._menu.clear()
+        if self._show_none:
+            action = self._menu.addAction(_swatch(None, self._border, empty=True), self._none_label)
+            action.setCheckable(True)
+            action.setChecked(self._empty)
+            action.triggered.connect(self.cleared)
+            self._menu.addSeparator()
+        for name, code in COLORS:
+            self._add_color(name, QColor(code))
+        custom_recents = [color for color in self._recents() if color.name() not in COLOR_NAMES]
+        if custom_recents:
+            self._menu.addSection("Recent colors")
+            for color in custom_recents:
+                self._add_color(color.name().upper(), color)
+        self._menu.addSeparator()
+        self._menu.addAction("Custom color…", self._choose_custom)
 
-        if self._allow_none:
-            act = m.addAction(QIcon(_swatch_pixmap(QColor(255, 255, 255), 16, True,
-                                                   self._chip_border)),
-                              self._none_label)
-            act.triggered.connect(self._on_none)
-            m.addSeparator()
-
-        grid_action = QWidgetAction(m)
-        grid_action.setDefaultWidget(self._build_grid(PRESETS))
-        m.addAction(grid_action)
-
-        recents = list(self._recents_getter())
-        if recents:
-            lbl = QWidgetAction(m)
-            lbl.setDefaultWidget(self._build_caption("Recent"))
-            m.addAction(lbl)
-            rec_action = QWidgetAction(m)
-            rec_action.setDefaultWidget(self._build_grid(recents[:8]))
-            m.addAction(rec_action)
-
-        m.addSeparator()
-        more = m.addAction("More colors…")
-        more.triggered.connect(self._on_more)
-
-        if self._show_width:
-            m.addSeparator()
-            cap = QWidgetAction(m)
-            cap.setDefaultWidget(self._build_caption("Weight"))
-            m.addAction(cap)
-            w_action = QWidgetAction(m)
-            w_action.setDefaultWidget(self._build_widths())
-            m.addAction(w_action)
-
-    def _build_caption(self, text: str) -> QWidget:
-        lbl = QLabel(text)
-        lbl.setStyleSheet(f"color:{self._caption_color}; font-size:9px; "
-                          f"font-weight:bold; padding:2px 8px;")
-        return lbl
-
-    def _build_grid(self, colors) -> QWidget:
-        w = QWidget()
-        g = QGridLayout(w)
-        g.setContentsMargins(6, 4, 6, 4)
-        g.setSpacing(3)
-        cols = 4
-        for i, c in enumerate(colors):
-            b = QPushButton()
-            b.setFixedSize(22, 22)
-            b.setToolTip(c.name())
-            b.setStyleSheet(
-                f"QPushButton{{background:{c.name()};"
-                f"border:1px solid {self._chip_border};border-radius:4px;}}"
-                f"QPushButton:hover{{border:2px solid {self._accent};}}"
-            )
-            b.clicked.connect(lambda _, col=QColor(c): self._choose_color(col))
-            g.addWidget(b, i // cols, i % cols)
-        return w
-
-    def _build_widths(self) -> QWidget:
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(8, 2, 8, 6)
-        v.setSpacing(3)
-        for wd in (1, 2, 3, 5, 8):
-            b = QPushButton(f"{wd} px")
-            b.setFixedHeight(22)
-            b.clicked.connect(lambda _, ww=float(wd): self._choose_width(ww))
-            v.addWidget(b)
-        return w
-
-    def _choose_color(self, color: QColor):
-        was_none = self._is_none
-        self.set_current_color(color)
-        self._menu.close()
-        # If the border was cleared and the user picks a color, restore the width
-        # first so the canvas knows the border is no longer 0-width invisible.
-        if was_none and self._show_width:
-            if self._width <= 0:
-                self._width = 2.0
-            self.width_changed.emit(float(self._width))
-        self.color_changed.emit(QColor(color))
-
-    def _choose_width(self, w: float):
-        self._width = w
-        self._is_none = False
-        self._refresh_face()
-        self._menu.close()
-        self.width_changed.emit(float(w))
-
-    def _on_none(self):
-        self.set_none()
-        if self._show_width:
-            # "No line" on the stroke control = a borderless rectangle (width 0).
-            self.width_changed.emit(0.0)
-        else:
-            self.cleared.emit()
-
-    def _on_more(self):
-        color = QColorDialog.getColor(self._color, self, f"Pick {self._label} Color")
+    def _choose_custom(self):
+        color = QColorDialog.getColor(self._color or QColor("black"), self, f"Choose {self._label.lower()} color")
         if color.isValid():
-            self._choose_color(color)
+            self.color_changed.emit(color)
 
 
 class ToolBar(QWidget):
@@ -230,312 +141,288 @@ class ToolBar(QWidget):
     line_color_changed = Signal(QColor)
     fill_color_changed = Signal(QColor)
     fill_cleared = Signal()
+    border_cleared = Signal()
     line_width_changed = Signal(float)
+    opacity_previewed = Signal(float)
     opacity_changed = Signal(float)
     font_size_changed = Signal(int)
     font_color_changed = Signal(QColor)
+    label_requested = Signal()
+    preset_requested = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("ToolBar")
-        self._opacity = 0.5
-        self._font_size = 12
-        self._recents: list[QColor] = []
-        self._tool_btns: dict[str, QPushButton] = {}
+        self.setAccessibleName("Markup")
         self._current_tool = "select"
-        self._selection_types: set[str] = set()
-        # Icon tints for tool buttons; updated by apply_palette() on theme change.
-        # The LIGHT defaults only cover construction.
-        self._icon_color = LIGHT.text_dim
-        self._active_icon_color = LIGHT.accent_text
-        self._chip_border = LIGHT.border_strong
-        self._setup_ui()
-        self.setFixedWidth(180)
+        self._tool_btns = {}
+        self._recents = []
+        self._dragging_opacity = False
+        self._palette = LIGHT
+        self._build()
 
-    # ------------------------------------------------------------------
-    # Construction helpers
-    # ------------------------------------------------------------------
-
-    def _section(self, *widgets, lead_divider: bool = False) -> QWidget:
-        box = QWidget()
-        vbox = QVBoxLayout(box)
-        vbox.setContentsMargins(0, 0, 0, 0)
-        vbox.setSpacing(5)
-        if lead_divider:
-            vbox.addWidget(self._divider())
-        for w in widgets:
-            vbox.addWidget(w)
-        return box
-
-    def _setup_ui(self):
+    def _build(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 10, 6, 10)
-        layout.setSpacing(5)
-
-        # --- Tools (always): icon-led, accent-on-active rail buttons ---
-        layout.addWidget(self._section_label("TOOLS"))
-        for tid, label, tip in [
-            ("select",    "Select  V",    "Select, move and resize objects"),
-            ("pan",       "Pan  H",       "Drag to move the page. Nothing on it can be "
-                                          "selected or moved.\nHold Space for the same "
-                                          "thing without leaving the current tool,\nor "
-                                          "drag with the middle mouse button."),
-            ("rect",      "Rectangle  R", "Draw a rectangle"),
-            ("line",      "Line  L",      "Draw a line"),
-            ("text",      "Text  T",      "Place a text box"),
-        ]:
-            btn = QPushButton("  " + label)
-            btn.setObjectName("tool")
-            btn.setCheckable(True)
-            btn.setFixedHeight(36)
-            btn.setToolTip(tip)
-            btn.setIcon(themed_icon(_TOOL_ICONS[tid], self._icon_color))
-            btn.setIconSize(QSize(18, 18))
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.clicked.connect(lambda _, t=tid: self._on_tool(t))
-            self._tool_btns[tid] = btn
-            layout.addWidget(btn)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._tools = QButtonGroup(self)
+        for tools in (TOOL_SHORTCUTS[:2], TOOL_SHORTCUTS[2:]):
+            row = QHBoxLayout()
+            row.setSpacing(3)
+            for tool, name, key in tools:
+                button = QToolButton()
+                button.setObjectName("markupTool")
+                button.setText(name)
+                button.setAccessibleName(name)
+                button.setAccessibleDescription(f"Shortcut {key}. {TOOL_HINTS[tool]}")
+                button.setToolTip(f"{name} ({key})\n{TOOL_HINTS[tool]}")
+                button.setIconSize(QSize(18, 18))
+                button.setCheckable(True)
+                button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+                button.clicked.connect(lambda _checked, chosen=tool: self.trigger_tool(chosen))
+                self._tools.addButton(button)
+                self._tool_btns[tool] = button
+                row.addWidget(button, 1)
+            layout.addLayout(row)
         self._tool_btns["select"].setChecked(True)
+        layout.addWidget(self._separator())
 
-        # --- Appearance: Fill + Line dropdowns (contextual) ---
-        self._appearance_label = self._section_label("APPEARANCE")
-        layout.addWidget(self._divider())
-        layout.addWidget(self._appearance_label)
+        self._properties_toggle = QToolButton()
+        self._properties_toggle.setObjectName("propertiesToggle")
+        self._properties_toggle.setText("Properties")
+        self._properties_toggle.setCheckable(True)
+        self._properties_toggle.setChecked(True)
+        self._properties_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._properties_toggle.toggled.connect(self._set_properties_open)
+        layout.addWidget(self._properties_toggle)
+        self._properties_area = QScrollArea()
+        self._properties_area.setObjectName("propertiesArea")
+        self._properties_area.setWidgetResizable(True)
+        self._properties_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._properties_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._properties_area.setMinimumHeight(0)
+        layout.addWidget(self._properties_area, 1)
 
-        self._fill_btn = ColorToolButton(
-            "Fill", allow_none=True, none_label="No Fill",
-            recents_getter=lambda: self._recents,
-        )
-        self._fill_btn.setToolTip("Fill color for rectangles")
-        self._fill_btn.set_none()
-        self._fill_btn.color_changed.connect(self._on_fill_color)
+        panel = QWidget()
+        panel.setObjectName("propertiesPanel")
+        fields = QVBoxLayout(panel)
+        fields.setContentsMargins(0, 2, 0, 6)
+        fields.setSpacing(7)
+        self._scope_label = QLabel()
+        self._scope_label.setObjectName("markupScope")
+        self._scope_label.setWordWrap(True)
+        fields.addWidget(self._scope_label)
+        self._presets = StylePresetsButton()
+        self._presets.apply_requested.connect(self.preset_requested)
+        fields.addWidget(self._presets)
+
+        self._fill_btn = self._color_button(fields, "Fill", self.fill_color_changed, none="No fill")
         self._fill_btn.cleared.connect(self.fill_cleared)
-        layout.addWidget(self._fill_btn)
+        self._line_btn = self._color_button(fields, "Color", self.line_color_changed, none="No border")
+        self._line_btn.cleared.connect(self.border_cleared)
+        self._border_label = self._line_btn.parentWidget().layout().itemAt(0).widget()
 
-        self._line_btn = ColorToolButton(
-            "Border", allow_none=True, none_label="No Border", show_width=True,
-            recents_getter=lambda: self._recents,
-        )
-        self._line_btn.setToolTip("Border color and thickness for rectangles and lines")
-        self._line_btn.set_current_color(PRESETS[0])
-        self._line_btn.color_changed.connect(self._on_line_color)
-        self._line_btn.width_changed.connect(self.line_width_changed)
-        layout.addWidget(self._line_btn)
+        self._weight = QDoubleSpinBox()
+        self._weight.setRange(-1, 30)
+        self._weight.setDecimals(1)
+        self._weight.setSingleStep(0.5)
+        self._weight.setSuffix(" pt")
+        self._weight.setSpecialValueText("Mixed")
+        self._weight.setKeyboardTracking(False)
+        self._weight.valueChanged.connect(self._on_weight)
+        self._weight_row = self._field_row("Weight", self._weight)
+        fields.addWidget(self._weight_row)
 
-        # --- Text: font color + size (contextual) ---
-        self._font_color_btn = ColorToolButton(
-            "Text Color", recents_getter=lambda: self._recents,
-        )
-        self._font_color_btn.setToolTip("Color of text labels and text inside shapes")
-        self._font_color_btn.set_current_color(QColor(0, 0, 0))
-        self._font_color_btn.color_changed.connect(self._on_font_color)
+        self._opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self._opacity_slider.setObjectName("markupOpacitySlider")
+        self._opacity_slider.setRange(0, 100)
+        self._opacity_slider.setAccessibleName("Opacity slider")
+        self._opacity_spin = QSpinBox()
+        self._opacity_spin.setRange(-1, 100)
+        self._opacity_spin.setSuffix("%")
+        self._opacity_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._opacity_spin.setSpecialValueText("Mixed")
+        self._opacity_spin.setKeyboardTracking(False)
+        self._opacity_spin.valueChanged.connect(self._on_opacity_number)
+        self._opacity_slider.sliderPressed.connect(self._begin_opacity)
+        self._opacity_slider.valueChanged.connect(self._on_opacity_slider)
+        self._opacity_slider.sliderReleased.connect(self._finish_opacity)
 
-        size_row = QWidget()
-        size_layout = QHBoxLayout(size_row)
-        size_layout.setContentsMargins(0, 0, 0, 0)
-        size_layout.setSpacing(4)
-        size_layout.addWidget(QLabel("Size"))
-        self._font_combo = QComboBox()
-        self._font_combo.setEditable(True)
-        self._font_combo.setValidator(QIntValidator(4, 144, self))
-        self._font_combo.addItems(["8", "10", "12", "14", "18", "24", "36", "48", "72"])
-        self._font_combo.setCurrentText("12")
-        self._font_combo.setFixedHeight(26)
-        self._font_combo.activated.connect(
-            lambda _: self._on_font_size(self._font_combo.currentText()))
-        self._font_combo.lineEdit().editingFinished.connect(
-            lambda: self._on_font_size(self._font_combo.currentText()))
-        size_layout.addWidget(self._font_combo, stretch=1)
+        self._opacity_group = QWidget()
+        self._opacity_group.setObjectName("markupFieldGroup")
+        opacity = QVBoxLayout(self._opacity_group)
+        opacity.setContentsMargins(0, 0, 0, 0)
+        opacity.setSpacing(2)
+        opacity.addWidget(self._field_row("Opacity", self._opacity_spin))
+        opacity.addWidget(self._opacity_slider)
+        fields.addWidget(self._opacity_group)
 
-        self._text_section = self._section(
-            self._section_label("TEXT"), self._font_color_btn, size_row, lead_divider=True
-        )
-        layout.addWidget(self._text_section)
+        self._label_group = QWidget()
+        self._label_group.setObjectName("markupFieldGroup")
+        labels = QVBoxLayout(self._label_group)
+        labels.setContentsMargins(0, 0, 0, 0)
+        labels.setSpacing(7)
+        self._label_heading = QLabel("Label")
+        self._label_heading.setObjectName("markupScope")
+        labels.addWidget(self._label_heading)
+        self._font_color_btn = self._color_button(labels, "Text color", self.font_color_changed, caption="Color")
+        self._size = QSpinBox()
+        self._size.setRange(3, 144)
+        self._size.setSpecialValueText("Mixed")
+        self._size.setSuffix(" pt")
+        self._size.setKeyboardTracking(False)
+        self._size.valueChanged.connect(self._on_size)
+        labels.addWidget(self._field_row("Text size", self._size))
+        self._label_button = QToolButton()
+        self._label_button.setObjectName("editMarkupLabel")
+        self._label_button.clicked.connect(self.label_requested)
+        labels.addWidget(self._label_button)
+        fields.addWidget(self._label_group)
+        fields.addStretch(1)
+        self._properties_area.setWidget(panel)
+        self._hint = QLabel()
+        self._hint.setObjectName("markupHint")
+        self._hint.setWordWrap(True)
+        layout.addWidget(self._hint)
+        self._set_properties_open(True)
+        self.apply_palette(LIGHT)
+        self.show_selection({})
 
-        # --- Opacity (always): a preset dropdown, not a slider ---
-        layout.addWidget(self._divider())
-        layout.addWidget(self._section_label("OPACITY"))
-        self._opacity_btn = QToolButton()
-        self._opacity_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self._opacity_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._opacity_btn.setFixedHeight(28)
-        self._opacity_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        op_menu = QMenu(self._opacity_btn)
-        for pct in (100, 75, 50, 25, 10):
-            act = op_menu.addAction(f"{pct}%")
-            act.triggered.connect(lambda _, p=pct: self._on_opacity(p))
-        self._opacity_btn.setMenu(op_menu)
-        self._set_opacity_display(self._opacity)
-        layout.addWidget(self._opacity_btn)
-
-        layout.addStretch()
-
-        # --- Keyboard hints ---
-        layout.addWidget(self._divider())
-        hints = QLabel(
-            "V/R/L/T: tools\n"
-            "Del: delete\n"
-            "Dbl-click: text\n"
-            "Ctrl+drag: copy\n"
-            "Shift+drag: straight\n"
-            "Ctrl+scroll: zoom\n"
-            "Shift+draw: constrain"
-        )
-        hints.setWordWrap(True)
-        hints.setObjectName("section")
-        hints.setStyleSheet("font-size: 9px; line-height: 1.4; letter-spacing: 0;")
-        layout.addWidget(hints)
-
-        self._update_context()
-
-    def _section_label(self, text: str) -> QLabel:
-        lbl = QLabel(text)
-        lbl.setObjectName("section")
-        lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        return lbl
-
-    def _divider(self) -> QFrame:
+    @staticmethod
+    def _separator():
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
         return line
 
-    # ------------------------------------------------------------------
-    # Recent colors
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _field_row(name, control):
+        row = QWidget()
+        row.setObjectName("markupFieldGroup")
+        if isinstance(control, QAbstractSpinBox):
+            control.setObjectName("markupNumber")
+            control.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        label = QLabel(name)
+        label.setBuddy(control)
+        control.setAccessibleName(name)
+        layout.addWidget(label, 1)
+        layout.addWidget(control)
+        return row
 
-    def _push_recent(self, color: QColor):
-        name = color.name()
-        self._recents = [c for c in self._recents if c.name() != name]
-        self._recents.insert(0, QColor(color))
-        del self._recents[8:]
+    def _color_button(self, layout, name, signal, *, none=None, caption=None):
+        button = ColorToolButton(name, lambda: self._recents, none_label=none)
+        button.color_changed.connect(self._remember_color)
+        button.color_changed.connect(signal)
+        layout.addWidget(self._field_row(caption or name, button))
+        button.setAccessibleName(name)
+        return button
 
-    # ------------------------------------------------------------------
-    # Signal slots
-    # ------------------------------------------------------------------
+    def _remember_color(self, color):
+        self._recents = [color, *(recent for recent in self._recents if recent != color)][:6]
 
-    def _on_tool(self, tool: str):
-        self._current_tool = tool
-        for tid, btn in self._tool_btns.items():
-            btn.setChecked(tid == tool)
-        self._retint_tool_icons()
-        self._update_context()
-        self.tool_changed.emit(tool)
+    def _set_properties_open(self, opened):
+        self._properties_toggle.setArrowType(Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+        self._properties_toggle.setAccessibleDescription("Expanded" if opened else "Collapsed")
+        self._properties_area.setVisible(opened)
+        self._hint.setVisible(opened)
+        self.setFixedWidth(216 if opened else 188)
 
-    def _retint_tool_icons(self):
-        """The active tool's icon sits on a gold fill → tint it dark; the rest use
-        the normal text color. (qtawesome glyphs recolor per state, but Qt won't
-        swap a QIcon by QSS state, so we re-set them here.)"""
-        for tid, btn in self._tool_btns.items():
-            color = self._active_icon_color if btn.isChecked() else self._icon_color
-            btn.setIcon(themed_icon(_TOOL_ICONS[tid], color))
+    def _begin_opacity(self):
+        self._dragging_opacity = True
+
+    def _on_opacity_slider(self, value):
+        with QSignalBlocker(self._opacity_spin):
+            self._opacity_spin.setValue(value)
+        if self._dragging_opacity:
+            self.opacity_previewed.emit(value / 100)
+        else:
+            self.opacity_changed.emit(value / 100)
+
+    def _finish_opacity(self):
+        if self._dragging_opacity:
+            self._dragging_opacity = False
+            if self._opacity_spin.value() >= 0:
+                self.opacity_changed.emit(self._opacity_slider.value() / 100)
+
+    def _on_opacity_number(self, value):
+        if value >= 0:
+            with QSignalBlocker(self._opacity_slider):
+                self._opacity_slider.setValue(value)
+            self.opacity_changed.emit(value / 100)
+
+    def _on_size(self, value):
+        if value >= 4:
+            self.font_size_changed.emit(value)
+
+    def _on_weight(self, value):
+        if value >= 0:
+            self.line_width_changed.emit(value)
 
     def apply_palette(self, palette):
-        """Re-tint tool-button icons + color-chip borders for the new theme."""
-        # An inactive tool button is text_dim in the stylesheet, so its icon is
-        # too; only the active one sits on an accent fill.
-        self._icon_color = palette.text_dim
-        self._active_icon_color = palette.accent_text
-        self._chip_border = palette.border_strong
-        self._retint_tool_icons()
-        # Refresh the color dropdowns so chips, captions and hover rings match.
-        for btn in (getattr(self, "_fill_btn", None), getattr(self, "_line_btn", None),
-                    getattr(self, "_font_color_btn", None)):
-            if btn is not None:
-                btn.apply_palette(palette)
+        self._palette = palette
+        self._retint_icons()
+        for button in (self._fill_btn, self._line_btn, self._font_color_btn):
+            button.apply_palette(palette)
 
-    def _on_line_color(self, color: QColor):
-        self._push_recent(color)
-        self.line_color_changed.emit(color)
+    def _retint_icons(self):
+        for tool, button in self._tool_btns.items():
+            color = self._palette.accent_text if button.isChecked() else self._palette.text_dim
+            button.setIcon(themed_icon(TOOL_ICONS[tool], color))
 
-    def _on_fill_color(self, color: QColor):
-        self._push_recent(color)
-        self.fill_color_changed.emit(color)
+    def show_selection(self, summary):
+        self._dragging_opacity = False
+        types = summary.get("types") or set()
+        count = summary.get("count", 0)
+        active_types = types or {self._current_tool}
+        fields = set.intersection(*(STYLE_FIELDS.get(kind, set()) for kind in active_types))
+        title = dict((tool, name) for tool, name, _ in TOOL_SHORTCUTS)
+        if count == 1:
+            kind = next(iter(types))
+            name = title.get(kind, "highlight" if kind == "text_highlight" else kind)
+            self._scope_label.setText(f"Selected {name.lower()}")
+        elif count > 1:
+            self._scope_label.setText(f"{count} annotations selected")
+        else:
+            self._scope_label.setText(f"New {title[self._current_tool].lower()}" if fields else "")
+        self._scope_label.setVisible(bool(fields) or count > 0)
+        self._hint.setText(TOOL_HINTS[self._current_tool])
+        self._fill_btn.parentWidget().setVisible("fill" in fields)
+        self._line_btn.parentWidget().setVisible("stroke" in fields)
+        self._weight_row.setVisible("weight" in fields)
+        self._opacity_group.setVisible("opacity" in fields)
+        self._label_group.setVisible("font" in fields)
+        self._label_button.setVisible("label" in fields and count == 1)
+        label = "text" if active_types == {"text"} else "label"
+        action = "Edit" if summary.get("text") else "Add"
+        self._label_button.setText(f"{action} {label}…")
+        self._label_heading.setText("Text" if active_types == {"text"} else "Label")
+        opacity = summary.get("opacity")
+        size = summary.get("font_size")
+        weight = summary.get("line_width")
+        self._fill_btn.set_state(summary.get("fill_color"), empty=summary.get("fill") is False)
+        is_rect = active_types == {"rect"}
+        line_label = "Border" if is_rect else "Stroke"
+        no_border = is_rect and weight == 0
+        self._line_btn.set_state(summary.get("stroke_color"), empty=no_border, show_none=is_rect,
+                                 label=line_label)
+        self._border_label.setText(line_label)
+        self._font_color_btn.set_state(summary.get("font_color"))
+        self._weight.setToolTip("Hairline" if active_types == {"line"} and weight == 0 else "")
+        with (QSignalBlocker(self._size), QSignalBlocker(self._weight),
+              QSignalBlocker(self._opacity_spin), QSignalBlocker(self._opacity_slider)):
+            self._size.setValue(3 if size is None else size)
+            self._weight.setValue(-1 if weight is None else weight)
+            percent = round(opacity * 100) if opacity is not None else -1
+            self._opacity_spin.setValue(percent)
+            self._opacity_slider.setValue(percent if percent >= 0 else 50)
+        self._presets.set_context(self._current_tool, summary)
 
-    def _on_font_color(self, color: QColor):
-        self._push_recent(color)
-        self.font_color_changed.emit(color)
-
-    def _on_font_size(self, text: str):
-        try:
-            v = int(text)
-        except (ValueError, TypeError):
-            return
-        v = max(4, min(144, v))
-        if v == self._font_size:
-            self._font_combo.setCurrentText(str(v))
-            return
-        self._font_size = v
-        self._font_combo.setCurrentText(str(v))
-        self.font_size_changed.emit(v)
-
-    def _on_opacity(self, pct: int):
-        self._opacity = pct / 100.0
-        self._opacity_btn.setText(f"Opacity: {pct}%")
-        self.opacity_changed.emit(self._opacity)
-
-    def _set_opacity_display(self, opacity: float):
-        self._opacity = opacity
-        self._opacity_btn.setText(f"Opacity: {int(round(opacity * 100))}%")
-
-    # ------------------------------------------------------------------
-    # Selection → panel sync (no signals fired)
-    # ------------------------------------------------------------------
-
-    def show_selection(self, summary: dict):
-        """Reflect the selected object(s) in the controls without emitting signals."""
-        self._selection_types = set(summary.get("types", set())) if summary else set()
-
-        stroke = summary.get("stroke_color") if summary else None
-        if stroke is not None:
-            self._line_btn.set_current_color(stroke)
-
-        line_width = summary.get("line_width") if summary else None
-        if line_width is not None:
-            self._line_btn.set_width(line_width)
-            if line_width <= 0:
-                # A 0-width border IS "No Border", so show that, not a color chip.
-                self._line_btn.set_none()
-
-        fill = summary.get("fill") if summary else None
-        fill_color = summary.get("fill_color") if summary else None
-        if fill is False:
-            self._fill_btn.set_none()
-        elif fill_color is not None:
-            self._fill_btn.set_current_color(fill_color)
-
-        opacity = summary.get("opacity") if summary else None
-        if opacity is not None:
-            self._set_opacity_display(opacity)
-
-        font_size = summary.get("font_size") if summary else None
-        if font_size is not None:
-            self._font_size = int(font_size)
-            self._font_combo.blockSignals(True)
-            self._font_combo.setCurrentText(str(int(font_size)))
-            self._font_combo.blockSignals(False)
-
-        font_color = summary.get("font_color") if summary else None
-        if font_color is not None:
-            self._font_color_btn.set_current_color(font_color)
-
-        self._update_context()
-
-    def _update_context(self):
-        """Show only the property controls relevant to the current tool/selection."""
-        tool = self._current_tool
-        types = self._selection_types
-        text_ctx = (tool in ("text", "rect")
-                    or bool(types & {"text", "rect", "highlight"}))
-        line_ctx = (tool in ("rect", "line")
-                    or bool(types & {"rect", "line", "highlight"}))
-        fill_ctx = tool == "rect" or "rect" in types
-
-        self._appearance_label.setVisible(fill_ctx or line_ctx)
-        self._fill_btn.setVisible(fill_ctx)
-        self._line_btn.setVisible(line_ctx)
-        self._text_section.setVisible(text_ctx)
-
-    def trigger_tool(self, tool: str):
+    def trigger_tool(self, tool):
         if tool in self._tool_btns:
-            self._on_tool(tool)
+            self._current_tool = tool
+            self._tool_btns[tool].setChecked(True)
+            self._retint_icons()
+            self.tool_changed.emit(tool)

@@ -102,7 +102,7 @@ import uuid
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QMenuBar, QMessageBox, QStatusBar, QApplication,
-    QToolButton, QButtonGroup,
+    QLabel, QToolButton, QButtonGroup,
 )
 from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, QSize, Signal
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut, QIcon
@@ -138,6 +138,7 @@ from ui.frameless import FramelessHelper
 from ui.title_bar import TitleBar
 from ui.preferences_dialog import PreferencesDialog
 from ui.page_jump import PageJump
+from ui.shortcuts import ShortcutDialog, TOOL_SHORTCUTS
 from ui.print_support import print_active_document, report_print_result
 from ui.reopen_stack import capture_view, reopen_stack
 from ui.session import recorder
@@ -195,7 +196,7 @@ class MainWindow(QMainWindow):
         # so a window that has not joined would think it was the first.
         self._registry = WindowRegistry.instance()
         self.setAcceptDrops(True)   # PDFs dragged from Explorer: see dropEvent
-        self.setMinimumSize(1100, 720)
+        self.setMinimumSize(700, 460)
         icon_path = app_icon_path()
         if icon_path:
             self.setWindowIcon(QIcon(icon_path))
@@ -284,6 +285,7 @@ class MainWindow(QMainWindow):
         self._update_notice.apply_palette(palette)
         self._title_bar.apply_palette(palette)
         self._retint_fit_icons(palette)
+        self._retint_navigation_icons(palette)
         if hasattr(self, "_theme_action"):
             dark = self._theme.is_dark
             self._theme_action.setText("Light Mode" if dark else "Dark Mode")
@@ -668,8 +670,18 @@ class MainWindow(QMainWindow):
         # out left to right in the order they're added, so this one is added first.
         self._page_jump = PageJump()
         self._page_jump.page_requested.connect(self._on_page_jump)
+        self._page_jump.set_label_resolver(self._lookup_page_label)
+        self._page_jump.label_not_found.connect(
+            lambda: self._status_message("No page matches that PDF label."))
         self._status.addPermanentWidget(self._page_jump)
 
+        self._zoom_display = QLabel()
+        self._zoom_display.setObjectName("zoomDisplay")
+        self._zoom_display.setAccessibleName("Current zoom")
+        self._zoom_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._zoom_display.setMinimumWidth(self._zoom_display.fontMetrics().horizontalAdvance("1000%") + 10)
+        self._zoom_display.hide()
+        self._status.addPermanentWidget(self._zoom_display)
         self._status.addPermanentWidget(self._build_fit_group())
 
     def _build_chrome_rows(self):
@@ -783,6 +795,9 @@ class MainWindow(QMainWindow):
         ("status_message", "_status_message"),
         ("page_changed", "_on_view_page_changed"),
         ("fit_mode_broken", "_on_fit_mode_broken"),
+        ("zoom_changed", "_update_zoom_display"),
+        ("navigation_changed", "_update_navigation_controls"),
+        ("highlight_availability_changed", "_update_highlight_action"),
         ("default_fit_requested", "_apply_default_fit"),
     )
 
@@ -816,8 +831,11 @@ class MainWindow(QMainWindow):
         """A different document came to the front. Rebind everything it drives."""
         if previous is not None:
             self._disconnect_view(previous)
+        self._update_highlight_action()
         if current is None:
+            self._update_navigation_controls()
             self._page_jump.set_total(0)
+            self._update_zoom_display()
             self._update_title()
             return
         self._connect_view(current)
@@ -826,6 +844,8 @@ class MainWindow(QMainWindow):
         # Re-announces the title, the status line and the page, so all three
         # stop showing the tab that just left.
         current.refresh_chrome()
+        self._update_zoom_display()
+        self._update_navigation_controls()
 
     def _rebuild_undo_actions(self):
         """Point Edit > Undo / Redo at this WINDOW's history. Once, not per tab.
@@ -879,6 +899,7 @@ class MainWindow(QMainWindow):
 
     def _status_message(self, text: str):
         self._status.showMessage(text)
+        self._status.setAccessibleDescription(text)
 
     def show_status(self, text: str):
         """Put a line in the status bar from outside this window.
@@ -897,11 +918,80 @@ class MainWindow(QMainWindow):
         follows a signal instead of being poked from inside the view.
         """
         view = self.view
+        self._update_zoom_display()
         if view is not None and view.has_document():
             self._page_jump.set_total(view.page_count())
             self._page_jump.set_current_page(page_num)
+            self._page_jump.set_display_label(view.current_page_label())
         else:
             self._page_jump.set_total(0)
+
+    def _update_zoom_display(self):
+        view = self.view
+        if view is None or not view.has_document():
+            self._zoom_display.hide()
+            return
+        percent = round(view.view_scale() * view.raster_scale() * 100)
+        text = f"{percent}%"
+        if text != self._zoom_display.text():
+            self._zoom_display.setText(text)
+            self._zoom_display.setAccessibleDescription(text)
+        mode = self.fit_mode_labels().get(view.fit_mode(), "Manual zoom")
+        self._zoom_display.setToolTip(mode)
+        self._zoom_display.show()
+
+    def _build_navigation_group(self):
+        widget = QWidget()
+        widget.setObjectName("fitGroup")
+        layout = QHBoxLayout(widget)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(1)
+        for action, glyph in (
+            (self._back_action, "mdi6.arrow-left"),
+            (self._forward_action, "mdi6.arrow-right"),
+            (self._bookmarks_action, "mdi6.bookmark-outline"),
+        ):
+            button = QToolButton()
+            button.setObjectName("fitmode")
+            button.setDefaultAction(action)
+            button.setAccessibleName(action.text())
+            button.setToolTip(f"{action.text()} ({action.shortcut().toString()})")
+            button.setIconSize(QSize(15, 15))
+            button.setProperty("navigationGlyph", glyph)
+            layout.addWidget(button)
+        return widget
+
+    def _retint_navigation_icons(self, palette):
+        for button in self._navigation_group.findChildren(QToolButton):
+            color = palette.accent_text if button.isChecked() else palette.text_dim
+            icon = themed_icon(button.property("navigationGlyph"), color)
+            button.defaultAction().setIcon(icon)
+            button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextOnly if icon.isNull() else Qt.ToolButtonStyle.ToolButtonIconOnly)
+
+    def _update_navigation_controls(self):
+        view = self.view
+        available = view is not None and view.has_document()
+        self._back_action.setEnabled(available and view.can_navigate_back())
+        self._forward_action.setEnabled(available and view.can_navigate_forward())
+        self._bookmarks_action.setEnabled(available)
+        self._bookmarks_action.setChecked(available and view.bookmarks_visible())
+        self._navigation_group.setVisible(available)
+        self._retint_navigation_icons(self._theme.palette)
+        if view is not None:
+            self._sync_fit_group(view)
+
+    def _navigate_back(self):
+        if self.view is not None:
+            self.view.navigate_back()
+
+    def _navigate_forward(self):
+        if self.view is not None:
+            self.view.navigate_forward()
+
+    def _set_bookmarks_visible(self, visible):
+        if self.view is not None:
+            self.view.set_bookmarks_visible(visible)
 
     def _build_fit_group(self) -> QWidget:
         """The view-mode control: one icon per mode, exactly one of them active.
@@ -924,6 +1014,7 @@ class MainWindow(QMainWindow):
             btn.setObjectName("fitmode")
             btn.setCheckable(True)
             btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             glyph = themed_icon(icon, LIGHT.text_dim) if qtawesome_available() else QIcon()
             if glyph.isNull():
@@ -993,6 +1084,9 @@ class MainWindow(QMainWindow):
         self._add_action(em, "Find…", self._open_search, QKeySequence.StandardKey.Find)
         em.addSeparator()
         self._add_action(em, "Copy", self.copy_selection, QKeySequence.StandardKey.Copy)
+        self._highlight_text_action = self._add_action(
+            em, "Highlight Selected Text", self.highlight_selected_text, "Ctrl+Shift+H")
+        self._highlight_text_action.setEnabled(False)
         self._add_action(em, "Paste", self.paste, QKeySequence.StandardKey.Paste)
         self._add_action(em, "Delete Selected", self._delete_key,
                          QKeySequence.StandardKey.Delete)
@@ -1005,6 +1099,9 @@ class MainWindow(QMainWindow):
 
         pm = mb.addMenu("Page")
         self._add_action(pm, "Go to Page…", self._focus_page_jump, "Ctrl+G")
+        self._back_action = self._add_action(pm, "Back", self._navigate_back, "Alt+Left")
+        self._forward_action = self._add_action(pm, "Forward", self._navigate_forward, "Alt+Right")
+        pm.addSeparator()
         self._add_action(pm, "Delete Current Page", self.delete_current_page)
         pm.addSeparator()
         self._add_action(pm, "Rotate Right 90", lambda: self._rotate(90), "Ctrl+R")
@@ -1018,6 +1115,11 @@ class MainWindow(QMainWindow):
         self._panel_action.setShortcut("Ctrl+B")
         self._panel_action.toggled.connect(self._on_panel_toggled)
         vm.addAction(self._panel_action)
+        self._bookmarks_action = self._add_action(
+            vm, "Bookmarks", self._set_bookmarks_visible, "Ctrl+Shift+B")
+        self._bookmarks_action.setCheckable(True)
+        self._navigation_group = self._build_navigation_group()
+        self._status.insertPermanentWidget(0, self._navigation_group)
         panel_visible = settings().view.page_panel_visible
         self._panel_action.setChecked(panel_visible)
         # Views are built after this runs and read the action for their initial
@@ -1042,16 +1144,23 @@ class MainWindow(QMainWindow):
                         self._theme.palette.text))
 
         hm = mb.addMenu("Help")
-        # The version, sitting directly above the control that asks whether it
-        # is the newest one. Disabled because it is a statement, not a command:
-        # "Check for Updates" is the only thing here to press, and the number it
-        # is talking about should be readable without pressing anything.
+        self._shortcut_dialog = None
+        # Keep the version beside the update command.
         self._version_action = QAction(f"Rapid PDF v{APP_VERSION}", self)
         self._version_action.setEnabled(False)
         hm.addAction(self._version_action)
         self._add_action(hm, "Check for Updates…", self.check_for_updates)
         hm.addSeparator()
+        self._add_action(hm, "Keyboard Shortcuts…", self.show_shortcuts, "F1")
         self._add_action(hm, "About Rapid PDF", self._about)
+
+    def show_shortcuts(self):
+        if self._shortcut_dialog is None:
+            self._shortcut_dialog = ShortcutDialog(self)
+            self._shortcut_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self._shortcut_dialog.show()
+        self._shortcut_dialog.raise_()
+        self._shortcut_dialog.activateWindow()
 
     # ------------------------------------------------------------------
     # Preferences (see ui/preferences_dialog.py)
@@ -1146,13 +1255,13 @@ class MainWindow(QMainWindow):
             action.setShortcut(shortcut)
         action.triggered.connect(slot)
         menu.addAction(action)
+        return action
 
     def _setup_shortcuts(self):
         # Window level on purpose: two live views each owning a QShortcut for
         # "v" is ambiguous to Qt, which then routes it to neither. `view` is
         # the front one, so a single shortcut still reaches the right canvas.
-        for key, tool in [("v", "select"), ("h", "pan"), ("r", "rect"),
-                          ("l", "line"), ("t", "text")]:
+        for tool, _, key in TOOL_SHORTCUTS:
             sc = QShortcut(key, self)
             sc.activated.connect(lambda t=tool: self.trigger_tool(t))
         # Alt+Space is the system menu on every Windows window and it stops
@@ -1547,7 +1656,7 @@ class MainWindow(QMainWindow):
         return result
 
     def enhance_for_search(self):
-        self.view.enhance_for_search()
+        self.view.choose_ocr_scope()
 
     def copy_selection(self):
         self.view.copy_selection()
@@ -1581,6 +1690,15 @@ class MainWindow(QMainWindow):
             view._organizer.rotate_selected(delta)
         else:
             view._page_panel.rotate_selection(delta)
+
+    def _update_highlight_action(self):
+        view = self.view
+        self._highlight_text_action.setEnabled(view is not None and view.can_highlight_text())
+
+    def highlight_selected_text(self):
+        view = self.view
+        if view is not None:
+            view.highlight_selected_text()
 
     def _bring_to_front(self):
         self.view.bring_to_front()
@@ -1616,6 +1734,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # The status bar's page box
     # ------------------------------------------------------------------
+
+    def _lookup_page_label(self, label):
+        view = self.view
+        return view.lookup_page_label(label) if view is not None else None
 
     def _focus_page_jump(self):
         """Ctrl+G / Page > Go to Page. Puts the cursor in the status-bar page box."""
