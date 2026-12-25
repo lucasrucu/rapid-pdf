@@ -49,6 +49,7 @@ from typing import Callable
 
 from PySide6.QtCore import QCoreApplication, QSettings, QStandardPaths, QTimer
 
+from core.markup_presets import normalize_presets
 from core.render_scale import (
     AUTO as RENDER_SCALE_AUTO, RENDER_SCALE_CHOICES, RENDER_SCALE_LADDER)
 
@@ -96,6 +97,9 @@ DEFAULTS: dict = {
         "default_fit_mode": "fit_page",
         "organizer_zoom_index": _DEFAULT_ORGANIZER_ZOOM_INDEX,
         "render_scale": RENDER_SCALE_AUTO,
+    },
+    "markup": {
+        "presets": [],
     },
     "startup": {
         "restore_tabs": False,
@@ -382,6 +386,18 @@ class ViewSection(_Section):
     render_scale = _Field(_as_str, allowed=RENDER_SCALE_CHOICES)
 
 
+class MarkupSection(_Section):
+    _name = "markup"
+
+    @property
+    def presets(self):
+        return normalize_presets(self._store._raw_get(self._name, "presets"))
+
+    @presets.setter
+    def presets(self, value):
+        self._store._raw_set(self._name, "presets", normalize_presets(value))
+
+
 class StartupSection(_Section):
     _name = "startup"
 
@@ -394,7 +410,7 @@ class StartupSection(_Section):
 class SessionSection(_Section):
     _name = "session"
 
-    # The one field in the schema that is a structure rather than a scalar.
+    # This complex field is normalised one entry at a time.
     # `_as_session_windows` is both the validator and the normaliser, so a
     # hand-edited or half-written session reads back as "no session" exactly
     # the way a nonsense `x_closes` reads back as "window", and the restore
@@ -429,6 +445,7 @@ class Settings:
         self.appearance = AppearanceSection(self)
         self.files = FilesSection(self)
         self.view = ViewSection(self)
+        self.markup = MarkupSection(self)
         self.startup = StartupSection(self)
         self.session = SessionSection(self)
 
@@ -456,7 +473,7 @@ class Settings:
         """Effective values for every section, defaults folded in."""
         out = {"schema_version": self.schema_version}
         for section in (self.close, self.appearance, self.files, self.view,
-                        self.startup, self.session):
+                        self.markup, self.startup, self.session):
             out[section._name] = section.as_dict()
         return out
 

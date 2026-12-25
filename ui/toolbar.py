@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QMenu, QScrollArea, QSizePolicy, QSlider, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
+from ui.markup_presets import StylePresetsButton
 from ui.shortcuts import TOOL_SHORTCUTS
 from ui.theme import LIGHT, themed_icon
 
@@ -144,6 +145,7 @@ class ToolBar(QWidget):
     font_size_changed = Signal(int)
     font_color_changed = Signal(QColor)
     label_requested = Signal()
+    preset_requested = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -209,6 +211,9 @@ class ToolBar(QWidget):
         self._scope_label.setObjectName("markupScope")
         self._scope_label.setWordWrap(True)
         fields.addWidget(self._scope_label)
+        self._presets = StylePresetsButton()
+        self._presets.apply_requested.connect(self.preset_requested)
+        fields.addWidget(self._presets)
 
         self._fill_btn = self._color_button(fields, "Fill", self.fill_color_changed, none="No fill")
         self._fill_btn.cleared.connect(self.fill_cleared)
@@ -409,6 +414,7 @@ class ToolBar(QWidget):
             percent = round(opacity * 100) if opacity is not None else -1
             self._opacity_spin.setValue(percent)
             self._opacity_slider.setValue(percent if percent >= 0 else 50)
+        self._presets.set_context(self._current_tool, summary)
 
     def trigger_tool(self, tool):
         if tool in self._tool_btns:

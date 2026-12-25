@@ -391,6 +391,7 @@ class DocumentView(QWidget):
         self._toolbar.font_size_changed.connect(self._canvas.set_font_size)
         self._toolbar.font_color_changed.connect(self._canvas.set_font_color)
         self._toolbar.label_requested.connect(self._canvas.edit_selected_label)
+        self._toolbar.preset_requested.connect(self._canvas.apply_style_preset)
         self._canvas.selection_changed.connect(self._toolbar.show_selection)
         editor_layout.addWidget(self._toolbar)
 

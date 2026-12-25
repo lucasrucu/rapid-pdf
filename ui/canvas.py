@@ -16,6 +16,7 @@ from PySide6.QtGui import (
     QUndoStack, QUndoCommand,
 )
 
+from core.markup_presets import normalize_preset, preset_family
 from core.render_scale import RENDER_SCALE_LADDER
 from ui.navigation import Destination, ViewPosition
 from ui.page_detail import PageBackgroundItem, ViewportDetail
@@ -1925,6 +1926,62 @@ class PDFCanvas(QGraphicsView):
                 self._font_color = QColor(color)
         items = self._selected_of_type((RectAnnotationItem, HighlightItem, TextAnnotationItem))
         self._apply_style_change(items, lambda item: item.set_font_color(color), "Change text color")
+
+    def apply_style_preset(self, candidate):
+        """Apply a saved appearance without copying geometry or label contents."""
+        try:
+            preset = normalize_preset(candidate)
+        except (TypeError, ValueError):
+            return False
+        selected = self._selected_of_type(AnnotationBase)
+        kinds = {item.ann_type for item in selected} if selected else {self._tool}
+        kind = preset["kind"]
+        if preset_family(kinds) != kind:
+            return False
+
+        style = preset["style"]
+        stroke = QColor(style["stroke_color"]) if style.get("stroke_color") is not None else None
+        fill = QColor(style["fill_color"]) if style.get("fill_color") is not None else None
+        color = QColor(style["font_color"]) if kind in {"rect", "text"} else None
+        self._clear_opacity_preview()
+        if not selected:
+            if kind == "rect":
+                if stroke is not None:
+                    self._stroke_color = stroke
+                if fill is not None:
+                    self._fill_color = fill
+                self._fill_enabled = fill is not None
+                self._line_width = style["line_width"]
+                self._opacity = style["opacity"]
+                self._rect_font_size = style["font_size"]
+                self._rect_font_color = color
+            elif kind == "line":
+                self._line_color = stroke
+                self._standalone_line_width = style["line_width"]
+                self._line_opacity = style["opacity"]
+            else:
+                self._font_size = style["font_size"]
+                self._font_color = color
+            self._on_selection_changed()
+            return True
+
+        def apply(item):
+            if kind in {"rect", "line"}:
+                if stroke is not None:
+                    item.set_stroke_color(stroke)
+                item.set_line_width(style["line_width"])
+                item.set_opacity(style["opacity"])
+            if kind == "rect":
+                if fill is None:
+                    item.set_fill(False, QColor())
+                else:
+                    item.set_fill_color(fill)
+            if kind in {"rect", "text"}:
+                item.set_font_size(style["font_size"])
+                item.set_font_color(color)
+
+        self._apply_style_change(selected, apply, f"Apply style {preset['name']}")
+        return True
 
     def edit_selected_label(self):
         items = self._selected_of_type((RectAnnotationItem, HighlightItem, TextAnnotationItem))
