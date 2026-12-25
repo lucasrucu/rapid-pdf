@@ -391,11 +391,10 @@ def test_raster_budget_evicts_old_pages_across_documents(qt_app, monkeypatch):
     second.close()
 
 
-def test_annotation_font_points_match_canvas_and_pdf_at_each_raster_scale(qt_app, store, tmp_path):
+def test_annotation_style_points_match_canvas_and_pdf_at_each_raster_scale(qt_app, store, tmp_path):
     from unittest.mock import Mock
-    from PySide6.QtCore import QPointF, QRectF
-    from PySide6.QtGui import QColor
-    from ui.canvas import PDFCanvas, RectAnnotationItem, TextAnnotationItem
+    from PySide6.QtCore import QLineF, QPointF, QRectF
+    from ui.canvas import LineAnnotationItem, PDFCanvas, RectAnnotationItem, TextAnnotationItem
 
     def red_height(samples, stride):
         rows = {index // stride for index in range(0, len(samples), 3)
@@ -417,6 +416,11 @@ def test_annotation_font_points_match_canvas_and_pdf_at_each_raster_scale(qt_app
         rectangle.set_font_size(24)
         rectangle.set_font_color(QColor("red"))
         canvas._attach_item(rectangle)
+        line = LineAnnotationItem(QLineF(25 * scale, 310 * scale, 70 * scale, 310 * scale),
+                                  QColor("black"), 1.0, 0, 2)
+        canvas._attach_item(line)
+        assert rectangle.pen().widthF() / scale == 2
+        assert line.pen().widthF() / scale == 2
         standalone = TextAnnotationItem(QPointF(20 * scale, 255 * scale), "Label",
                                         QColor("red"), 24, 0)
         canvas._attach_item(standalone)
@@ -431,6 +435,9 @@ def test_annotation_font_points_match_canvas_and_pdf_at_each_raster_scale(qt_app
         page = doc.doc[0]
         labels = [annot for annot in page.annots() if annot.type[1] == "FreeText"]
         assert len(labels) == 2
+        strokes = [annot.border["width"] for annot in page.annots()
+                   if annot.type[1] in ("Square", "Line")]
+        assert strokes == [2, 2]
         for label in labels:
             appearance = doc.doc.xref_get_key(label.xref, "DA")[1].split()
             assert float(appearance[-2]) == 24

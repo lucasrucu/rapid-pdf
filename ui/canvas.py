@@ -306,12 +306,14 @@ class HighlightItem(AnnotationItem):
 
 class RectAnnotationItem(AnnotationItem):
     def __init__(self, rect: QRectF, stroke_color: QColor, fill_color: QColor | None,
-                 opacity: float, page_num: int, line_width: float = 2.0):
+                 opacity: float, page_num: int, line_width: float = 2.0,
+                 raster_scale: float = 1.0):
         super().__init__(rect, page_num, "rect")
         self._stroke = QColor(stroke_color)
         self._fill = QColor(fill_color) if fill_color else None
         self._opacity = opacity
         self._line_width = line_width
+        self._raster_scale = raster_scale
         self._apply_style()
 
     def _apply_style(self):
@@ -321,7 +323,7 @@ class RectAnnotationItem(AnnotationItem):
         else:
             pen_c = QColor(self._stroke)
             pen_c.setAlphaF(self.paint_opacity())
-            self.setPen(QPen(pen_c, self._line_width))
+            self.setPen(QPen(pen_c, self._line_width * self._raster_scale))
         if self._fill:
             fill_c = QColor(self._fill)
             fill_c.setAlphaF(self.paint_opacity())
@@ -377,13 +379,12 @@ class RectAnnotationItem(AnnotationItem):
     def clone(self) -> "RectAnnotationItem":
         item = RectAnnotationItem(
             self.rect(), self._stroke, self._fill,
-            self._opacity, self.page_num, self._line_width,
+            self._opacity, self.page_num, self._line_width, self._raster_scale,
         )
         item.setPos(self.pos())
         item.text = self.text
         item._font_size = self._font_size
         item._font_color = QColor(self._font_color)
-        item._raster_scale = self._raster_scale
         return item
 
 
@@ -424,7 +425,7 @@ class LineAnnotationItem(QGraphicsLineItem, AnnotationBase):
     """A straight line annotation."""
 
     def __init__(self, line: QLineF, color: QColor, opacity: float,
-                 page_num: int, line_width: float = 2.0):
+                 page_num: int, line_width: float = 2.0, raster_scale: float = 1.0):
         super().__init__(line)
         self.page_num = page_num
         self.ann_type = "line"
@@ -432,6 +433,7 @@ class LineAnnotationItem(QGraphicsLineItem, AnnotationBase):
         self._color = QColor(color)
         self._opacity = opacity
         self._line_width = line_width
+        self._raster_scale = raster_scale
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
         self._apply_style()
@@ -443,7 +445,7 @@ class LineAnnotationItem(QGraphicsLineItem, AnnotationBase):
     def _apply_style(self):
         c = QColor(self._color)
         c.setAlphaF(self.paint_opacity())
-        self.setPen(QPen(c, self._line_width, Qt.PenStyle.SolidLine,
+        self.setPen(QPen(c, self._line_width * self._raster_scale, Qt.PenStyle.SolidLine,
                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
 
     def set_color(self, c: QColor):
@@ -476,7 +478,8 @@ class LineAnnotationItem(QGraphicsLineItem, AnnotationBase):
 
     def clone(self) -> "LineAnnotationItem":
         item = LineAnnotationItem(
-            self.line(), self._color, self._opacity, self.page_num, self._line_width
+            self.line(), self._color, self._opacity, self.page_num,
+            self._line_width, self._raster_scale,
         )
         item.setPos(self.pos())
         return item
@@ -1132,7 +1135,11 @@ class PDFCanvas(QGraphicsView):
 
     def _attach_item(self, item):
         """Add an item to the scene and its page's annotation list (idempotent)."""
-        if isinstance(item, AnnotationItem):
+        if isinstance(item, (RectAnnotationItem, LineAnnotationItem)):
+            if item._raster_scale != self._zoom:
+                item._raster_scale = self._zoom
+                item._apply_style()
+        elif isinstance(item, AnnotationItem):
             item._raster_scale = self._zoom
         elif isinstance(item, TextAnnotationItem):
             item.set_raster_scale(self._zoom)
@@ -2145,7 +2152,7 @@ class PDFCanvas(QGraphicsView):
                     fill = col("fill_color") if "fill_color" in j else None
                     item = RectAnnotationItem(
                         rect, col("stroke_color"), fill, opacity, page_num,
-                        j.get("line_width", 2.0),
+                        j.get("line_width", 2.0), z,
                     )
                 item.text = j.get("text", "")
                 item._raster_scale = z
@@ -2158,7 +2165,7 @@ class PDFCanvas(QGraphicsView):
                 line = QLineF(p1[0] * z, p1[1] * z, p2[0] * z, p2[1] * z)
                 return LineAnnotationItem(
                     line, col("color"), j.get("opacity", 1.0), page_num,
-                    j.get("line_width", 2.0),
+                    j.get("line_width", 2.0), z,
                 )
             if t == "text":
                 r = j["rect"]
@@ -3058,16 +3065,15 @@ class PDFCanvas(QGraphicsView):
                     self._temp_item = RectAnnotationItem(
                         QRectF(scene_pos, scene_pos),
                         self._stroke_color, fill, self._opacity, self._current_page,
-                        self._line_width,
+                        self._line_width, self._zoom,
                     )
                     self._temp_item._font_size = self._rect_font_size
-                    self._temp_item._raster_scale = self._zoom
                     self._temp_item._font_color = QColor(self._rect_font_color)
                 else:  # line
                     self._temp_item = LineAnnotationItem(
                         QLineF(scene_pos, scene_pos),
                         self._line_color, self._line_opacity, self._current_page,
-                        self._standalone_line_width,
+                        self._standalone_line_width, self._zoom,
                     )
 
                 self._scene.addItem(self._temp_item)

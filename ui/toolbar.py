@@ -220,7 +220,7 @@ class ToolBar(QWidget):
         self._weight.setRange(-1, 30)
         self._weight.setDecimals(1)
         self._weight.setSingleStep(0.5)
-        self._weight.setSuffix(" px")
+        self._weight.setSuffix(" pt")
         self._weight.setSpecialValueText("Mixed")
         self._weight.setKeyboardTracking(False)
         self._weight.valueChanged.connect(self._on_weight)
