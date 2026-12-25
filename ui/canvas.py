@@ -1662,6 +1662,19 @@ class PDFCanvas(QGraphicsView):
         self._set_text_range(0, len(words) - 1)
         return True
 
+    @staticmethod
+    def _word_line_quad(rect, direction):
+        """Keep quad vertex roles aligned with a right-angle text baseline."""
+        q = rect.quad
+        dx, dy = direction
+        if dy > 0.999:
+            return fitz.Quad(q.ur, q.lr, q.ul, q.ll)
+        if dy < -0.999:
+            return fitz.Quad(q.ll, q.ul, q.lr, q.ur)
+        if dx < -0.999:
+            return fitz.Quad(q.lr, q.ll, q.ur, q.ul)
+        return q
+
     def highlight_text_selection(self) -> bool:
         """Turn the selected words into one editable text markup annotation."""
         if not self.has_text_selection() or self._doc is None or not self._doc.doc:
@@ -1678,8 +1691,19 @@ class PDFCanvas(QGraphicsView):
                 lines[key] |= rect
             else:
                 lines[key] = rect
-        quads = [tuple(QPointF(p.x, p.y) for p in rect.quad * visible)
-                 for rect in lines.values() if not rect.is_empty]
+        # The word API gives boxes but no baseline direction. Read line
+        # directions only when making a highlight, without extracting images.
+        page = self._doc.doc[self._current_page]
+        try:
+            blocks = page.get_text("dict", flags=fitz.TEXTFLAGS_WORDS)["blocks"]
+            directions = {(block["number"], line_index): line["dir"]
+                          for block in blocks if block["type"] == 0
+                          for line_index, line in enumerate(block["lines"])}
+        except RuntimeError:
+            directions = {}
+        quads = [self._word_line_quad(rect, directions.get(key, (1, 0))) * visible
+                 for key, rect in lines.items() if not rect.is_empty]
+        quads = [tuple(QPointF(p.x, p.y) for p in quad) for quad in quads]
         if not quads:
             return False
         self.clear_text_selection()

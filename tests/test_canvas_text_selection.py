@@ -687,3 +687,28 @@ def test_arrow_draws_native_tip_and_keeps_style_in_print_and_reopen(qt_app, tmp_
     assert restored.to_annotation_dict(canvas.raster_scale()) == row
     canvas.set_document(None)
     doc.close()
+
+
+@pytest.mark.parametrize("word_rotation", [90, 180, 270])
+@pytest.mark.parametrize("page_rotation", [0, 90])
+def test_highlight_uses_intrinsic_label_direction(qt_app, tmp_path, word_rotation, page_rotation):
+    path = tmp_path / "vertical-text.pdf"
+    with fitz.open() as raw:
+        page = raw.new_page(width=500, height=500)
+        page.insert_text((230, 230), "VALVE TAG", rotate=word_rotation, fontsize=18)
+        page.set_cropbox(fitz.Rect(10, 25, 475, 470))
+        page.set_rotation(page_rotation)
+        raw.save(path)
+    canvas, doc = _canvas_for(path, 1.5)
+    assert canvas.select_all_text()
+    assert canvas.highlight_text_selection()
+    page = doc.doc[0]
+    expected, = page.search_for("VALVE TAG", quads=True)
+    doc.write_annotations(0, canvas.get_all_annotation_dicts(0))
+    highlight, = list(page.annots())
+    for actual, point in zip(highlight.vertices, expected):
+        assert actual == pytest.approx((point.x, point.y), abs=0.002)
+    # A wrongly ordered vertical quad expands the marker sideways several times.
+    assert highlight.rect.get_area() < 1.35 * expected.rect.get_area()
+    canvas.set_document(None)
+    doc.close()
